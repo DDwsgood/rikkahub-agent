@@ -19,12 +19,32 @@ import me.rerere.rikkahub.data.telegram.TelegramApiException
 import me.rerere.rikkahub.data.telegram.TelegramBotClient
 import me.rerere.rikkahub.data.telegram.TelegramBotPreferences
 import me.rerere.rikkahub.data.telegram.TelegramTokenFormatException
+import me.rerere.rikkahub.data.telegram.isTelegramOutboundChatAllowed
 import me.rerere.rikkahub.data.telegram.isValidTelegramBotToken
 import me.rerere.rikkahub.data.telegram.redactTelegramSecrets
+import me.rerere.rikkahub.data.telegram.telegramOutboundMediaRoots
 import me.rerere.rikkahub.service.TelegramBotService
+import me.rerere.rikkahub.service.resolveLocalArtifactFile
 import java.io.File
 
 private fun textPart(o: JsonObject) = listOf(UIMessagePart.Text(o.toString()))
+
+private fun outboundChatNotAllowedEnvelope(): JsonObject = buildJsonObject {
+    put("error", "chat_not_allowed")
+    put("detail", "Destination chat is not in the configured Telegram whitelist or default chat.")
+    put("recovery", "Add the chat id to Settings → Telegram bot (Allowed user / chat IDs) or set it as the default chat first.")
+}
+
+private fun outboundPathNotAllowedEnvelope(): JsonObject = buildJsonObject {
+    put("error", "path_not_allowed")
+    put("detail", "Outbound media may only be read from task artifacts, workspace, upload, or app cache directories.")
+    put("recovery", "Copy the file into the workspace/upload directory (or produce it as an artifact) and retry.")
+}
+
+private fun outboundFileNotFoundEnvelope(): JsonObject = buildJsonObject {
+    put("error", "file_not_found")
+    put("detail", "The requested file does not exist or is not a regular file.")
+}
 
 private inline fun safeApi(client: TelegramBotClient, block: () -> JsonObject): JsonObject = try {
     block()
@@ -235,7 +255,7 @@ fun telegramDisableTool(context: Context, prefs: TelegramBotPreferences): Tool =
 /** Add a Telegram user/chat id to the whitelist. */
 fun telegramAddWhitelistTool(prefs: TelegramBotPreferences): Tool = Tool(
     name = "telegram_add_whitelist",
-    description = "Add a Telegram user id (or chat id) to the bot's whitelist of allowed senders. Without a non-empty whitelist the bot ignores all incoming messages.".trimIndent().replace("\n", " "),
+    description = "Add a Telegram user id (or chat id) to the bot's whitelist of allowed senders. Without a non-empty whitelist the bot ignores all incoming messages. In groups/supergroups only senders whose user id is whitelisted may trigger the bot; adding only a group's chat id does not authorize its members.".trimIndent().replace("\n", " "),
     parameters = {
         InputSchema.Obj(
             properties = buildJsonObject {
@@ -275,7 +295,7 @@ fun telegramRemoveWhitelistTool(prefs: TelegramBotPreferences): Tool = Tool(
 /** Set the default chat id used by telegram_send_message when chat_id is omitted. */
 fun telegramSetDefaultChatTool(prefs: TelegramBotPreferences): Tool = Tool(
     name = "telegram_set_default_chat",
-    description = "Set the default chat id for outbound messages. telegram_send_message and friends use this when no chat_id is provided. Useful for cron jobs that should DM you the result.".trimIndent().replace("\n", " "),
+    description = "Set the default chat id for outbound messages. telegram_send_message and friends use this when no chat_id is provided. Useful for cron jobs that should DM you the result. Notification forwarding requires this chat id to also be in the Telegram whitelist.".trimIndent().replace("\n", " "),
     parameters = {
         InputSchema.Obj(
             properties = buildJsonObject {
@@ -329,8 +349,12 @@ fun telegramSendMessageTool(prefs: TelegramBotPreferences, client: TelegramBotCl
     execute = { input ->
         val p = input.jsonObject
         val text = p["text"]?.jsonPrimitive?.contentOrNull ?: error("text is required")
-        val chatId = p["chat_id"]?.jsonPrimitive?.longOrNull ?: prefs.current().defaultChatId
+        val cfg = prefs.current()
+        val chatId = p["chat_id"]?.jsonPrimitive?.longOrNull ?: cfg.defaultChatId
             ?: return@Tool textPart(buildJsonObject { put("error", "no chat_id and no default_chat_id set") })
+        if (!isTelegramOutboundChatAllowed(cfg, chatId)) {
+            return@Tool textPart(outboundChatNotAllowedEnvelope())
+        }
         val parseMode = p["parse_mode"]?.jsonPrimitive?.contentOrNull
         textPart(safeApi(client) { buildJsonObject {
             put("success", true)
@@ -375,15 +399,33 @@ private fun fileTooLargeEnvelope(
 }
 
 /** Send a photo from a local file path. */
-fun telegramSendPhotoTool(prefs: TelegramBotPreferences, client: TelegramBotClient): Tool = Tool(
+fun telegramSendPhotoTool(
+    prefs: TelegramBotPreferences,
+    client: TelegramBotClient,
+    context: Context? = null,
+): Tool = telegramSendPhotoToolWithRoots(
+    prefs = prefs,
+    client = client,
+    allowedRoots = {
+        if (context == null) emptyList()
+        else telegramOutboundMediaRoots(context.filesDir, context.cacheDir)
+    },
+)
+
+internal fun telegramSendPhotoToolWithRoots(
+    prefs: TelegramBotPreferences,
+    client: TelegramBotClient,
+    allowedRoots: () -> List<File>,
+): Tool = Tool(
     name = "telegram_send_photo",
     description = ("Send a photo via the bot from a local file path. Caption is optional. " +
-        "chat_id defaults to the configured default chat. HARD CAP: 10 MB — for larger " +
-        "images use telegram_send_document (50 MB cap).").trimIndent().replace("\n", " "),
+        "chat_id defaults to the configured default chat and must be in the Telegram whitelist or default chat. " +
+        "Only files under task artifacts, workspace, upload, or app cache can be sent. " +
+        "HARD CAP: 10 MB — for larger images use telegram_send_document (50 MB cap).").trimIndent().replace("\n", " "),
     parameters = {
         InputSchema.Obj(
             properties = buildJsonObject {
-                put("path", buildJsonObject { put("type", "string"); put("description", "Absolute local file path to the image") })
+                put("path", buildJsonObject { put("type", "string"); put("description", "Absolute local file path inside an allowed root") })
                 put("chat_id", buildJsonObject { put("type", "integer"); put("description", "Optional — defaults to telegram_set_default_chat value") })
                 put("caption", buildJsonObject { put("type", "string"); put("description", "Optional caption") })
             },
@@ -393,12 +435,17 @@ fun telegramSendPhotoTool(prefs: TelegramBotPreferences, client: TelegramBotClie
     execute = { input ->
         val p = input.jsonObject
         val path = p["path"]?.jsonPrimitive?.contentOrNull ?: error("path is required")
-        val chatId = p["chat_id"]?.jsonPrimitive?.longOrNull ?: prefs.current().defaultChatId
+        val cfg = prefs.current()
+        val chatId = p["chat_id"]?.jsonPrimitive?.longOrNull ?: cfg.defaultChatId
             ?: return@Tool textPart(buildJsonObject { put("error", "no chat_id and no default_chat_id set") })
+        if (!isTelegramOutboundChatAllowed(cfg, chatId)) {
+            return@Tool textPart(outboundChatNotAllowedEnvelope())
+        }
         val caption = p["caption"]?.jsonPrimitive?.contentOrNull
-        val file = File(path)
+        val file = resolveLocalArtifactFile(path, allowedRoots())
+            ?: return@Tool textPart(outboundPathNotAllowedEnvelope())
         if (!file.exists() || !file.isFile) {
-            return@Tool textPart(buildJsonObject { put("error", "file not found: $path") })
+            return@Tool textPart(outboundFileNotFoundEnvelope())
         }
         // Pre-flight size check so we don't waste an upload + battery on a request that will
         // 413 at the end. Same-shape envelope as the document tool so the model can branch
@@ -414,15 +461,33 @@ fun telegramSendPhotoTool(prefs: TelegramBotPreferences, client: TelegramBotClie
 )
 
 /** Send a document (any file). */
-fun telegramSendDocumentTool(prefs: TelegramBotPreferences, client: TelegramBotClient): Tool = Tool(
+fun telegramSendDocumentTool(
+    prefs: TelegramBotPreferences,
+    client: TelegramBotClient,
+    context: Context? = null,
+): Tool = telegramSendDocumentToolWithRoots(
+    prefs = prefs,
+    client = client,
+    allowedRoots = {
+        if (context == null) emptyList()
+        else telegramOutboundMediaRoots(context.filesDir, context.cacheDir)
+    },
+)
+
+internal fun telegramSendDocumentToolWithRoots(
+    prefs: TelegramBotPreferences,
+    client: TelegramBotClient,
+    allowedRoots: () -> List<File>,
+): Tool = Tool(
     name = "telegram_send_document",
     description = ("Send a file as a document via the bot from a local file path. " +
-        "chat_id defaults to the configured default chat. HARD CAP: 50 MB — for larger " +
-        "files, split and send the parts or share a link via telegram_send_message.").trimIndent().replace("\n", " "),
+        "chat_id defaults to the configured default chat and must be in the Telegram whitelist or default chat. " +
+        "Only files under task artifacts, workspace, upload, or app cache can be sent. " +
+        "HARD CAP: 50 MB — for larger files, split and send the parts or share a link via telegram_send_message.").trimIndent().replace("\n", " "),
     parameters = {
         InputSchema.Obj(
             properties = buildJsonObject {
-                put("path", buildJsonObject { put("type", "string"); put("description", "Absolute local file path") })
+                put("path", buildJsonObject { put("type", "string"); put("description", "Absolute local file path inside an allowed root") })
                 put("chat_id", buildJsonObject { put("type", "integer"); put("description", "Optional — defaults to telegram_set_default_chat value") })
                 put("caption", buildJsonObject { put("type", "string"); put("description", "Optional caption") })
             },
@@ -432,12 +497,17 @@ fun telegramSendDocumentTool(prefs: TelegramBotPreferences, client: TelegramBotC
     execute = { input ->
         val p = input.jsonObject
         val path = p["path"]?.jsonPrimitive?.contentOrNull ?: error("path is required")
-        val chatId = p["chat_id"]?.jsonPrimitive?.longOrNull ?: prefs.current().defaultChatId
+        val cfg = prefs.current()
+        val chatId = p["chat_id"]?.jsonPrimitive?.longOrNull ?: cfg.defaultChatId
             ?: return@Tool textPart(buildJsonObject { put("error", "no chat_id and no default_chat_id set") })
+        if (!isTelegramOutboundChatAllowed(cfg, chatId)) {
+            return@Tool textPart(outboundChatNotAllowedEnvelope())
+        }
         val caption = p["caption"]?.jsonPrimitive?.contentOrNull
-        val file = File(path)
+        val file = resolveLocalArtifactFile(path, allowedRoots())
+            ?: return@Tool textPart(outboundPathNotAllowedEnvelope())
         if (!file.exists() || !file.isFile) {
-            return@Tool textPart(buildJsonObject { put("error", "file not found: $path") })
+            return@Tool textPart(outboundFileNotFoundEnvelope())
         }
         // Pre-flight size check. Without this, large files get fully uploaded to
         // api.telegram.org before the 413 response — wastes ~minutes of bandwidth + battery,

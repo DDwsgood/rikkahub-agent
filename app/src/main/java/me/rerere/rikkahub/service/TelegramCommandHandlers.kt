@@ -574,7 +574,9 @@ internal suspend fun TelegramBotService.tryRescueImageFromTurn(
     convId: Uuid,
     baselineMessageCount: Int,
     chatId: Long,
+    authorize: suspend () -> Boolean = { true },
 ): Boolean {
+    if (!authorize()) return false
     val lastAssistant = runCatching {
         val conv = chatService.getConversationFlow(convId).value
         conv.currentMessages.drop(baselineMessageCount)
@@ -619,9 +621,10 @@ internal suspend fun TelegramBotService.tryRescueImageFromTurn(
             else ->
                 "📸 (rescued — model captured an image but didn't reply with a description)"
         }
+        if (!authorize()) return false
         return runCatching {
             client.sendPhoto(chatId, file, caption)
-            Log.i(TAG, "tryRescueImageFromTurn: sent ${tool.toolName} artifact to chat=$chatId path=$path")
+            Log.i(TAG, "tryRescueImageFromTurn: sent ${tool.toolName} artifact")
             true
         }.getOrElse {
             Log.w(TAG, "tryRescueImageFromTurn: sendPhoto failed", it)
@@ -717,6 +720,10 @@ internal suspend fun TelegramBotService.handleDoctorCommand(chatId: Long) {
  * it from the app, etc.), the message is replaced with a "no longer applicable" note.
  */
 internal suspend fun TelegramBotService.handleDoctorFixCallback(cq: TelegramCallbackQuery) {
+    if (authorizeCallbackNow(cq) == null) {
+        runCatching { client.answerCallbackQuery(cq.callbackQueryId) }
+        return
+    }
     val checkId = cq.data.removePrefix(DOCTOR_FIX_CB_PREFIX).trim()
     if (checkId.isEmpty()) {
         client.answerCallbackQuery(cq.callbackQueryId, "malformed fix callback")
@@ -736,6 +743,10 @@ internal suspend fun TelegramBotService.handleDoctorFixCallback(cq: TelegramCall
     if (af == null) {
         val msg = "✅ ${match?.label ?: checkId}: no longer needs a fix."
         runCatching { client.editMessageText(cq.chatId, msgId, msg) }
+        return
+    }
+    if (authorizeCallbackNow(cq) == null) {
+        runCatching { client.answerCallbackQuery(cq.callbackQueryId) }
         return
     }
     val outcome = runCatching { af.run() }

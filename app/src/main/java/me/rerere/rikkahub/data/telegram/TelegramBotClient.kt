@@ -539,6 +539,8 @@ data class TelegramIncomingMessage(
      *  download them (we currently always do; future surfaces might prefer a metadata-only
      *  prompt instead). */
     val attachments: List<TelegramAttachment> = emptyList(),
+    /** Bot API `chat.type`; defaults to PRIVATE for backwards-compatible direct construction. */
+    val chatType: TelegramChatType = TelegramChatType.PRIVATE,
 )
 
 /** Kind of a non-photo inbound Telegram attachment. */
@@ -584,6 +586,8 @@ data class TelegramCallbackQuery(
     val messageId: Long,
     val senderId: Long?,
     val data: String,
+    /** Bot API `chat.type` of the message carrying the inline keyboard. */
+    val chatType: TelegramChatType = TelegramChatType.PRIVATE,
 )
 
 /** Returns the parsed callback_query if [update] is one, else null. */
@@ -593,17 +597,21 @@ fun parseCallbackQuery(update: JsonObject): TelegramCallbackQuery? {
     val cqId = cq["id"]?.jsonPrimitive?.contentOrNull ?: return null
     val msg = cq["message"]?.jsonObject ?: return null
     val messageId = msg["message_id"]?.jsonPrimitive?.longOrNull ?: return null
-    val chatId = msg["chat"]?.jsonObject?.get("id")?.jsonPrimitive?.longOrNull ?: return null
+    val chat = msg["chat"]?.jsonObject
+    val chatId = chat?.get("id")?.jsonPrimitive?.longOrNull ?: return null
+    val chatType = parseTelegramChatType(chat?.get("type")?.jsonPrimitive?.contentOrNull)
     val senderId = cq["from"]?.jsonObject?.get("id")?.jsonPrimitive?.longOrNull
     val data = cq["data"]?.jsonPrimitive?.contentOrNull ?: ""
-    return TelegramCallbackQuery(updateId, cqId, chatId, messageId, senderId, data)
+    return TelegramCallbackQuery(updateId, cqId, chatId, messageId, senderId, data, chatType)
 }
 
 fun parseIncoming(update: JsonObject): TelegramIncomingMessage? {
     val updateId = update["update_id"]?.jsonPrimitive?.longOrNull ?: return null
     val msg = update["message"]?.jsonObject ?: return null
     val messageId = msg["message_id"]?.jsonPrimitive?.longOrNull ?: return null
-    val chatId = msg["chat"]?.jsonObject?.get("id")?.jsonPrimitive?.longOrNull ?: return null
+    val chat = msg["chat"]?.jsonObject
+    val chatId = chat?.get("id")?.jsonPrimitive?.longOrNull ?: return null
+    val chatType = parseTelegramChatType(chat?.get("type")?.jsonPrimitive?.contentOrNull)
     val senderId = msg["from"]?.jsonObject?.get("id")?.jsonPrimitive?.longOrNull
 
     // Telegram sends photo as an array of PhotoSize entries, ordered smallest -> largest.
@@ -680,5 +688,14 @@ fun parseIncoming(update: JsonObject): TelegramIncomingMessage? {
     // Drop the update only if there is nothing actionable: no text, no photos, no attachments.
     if (text.isEmpty() && photoFileIds.isEmpty() && attachments.isEmpty()) return null
 
-    return TelegramIncomingMessage(updateId, messageId, chatId, senderId, text, photoFileIds, attachments)
+    return TelegramIncomingMessage(
+        updateId = updateId,
+        messageId = messageId,
+        chatId = chatId,
+        senderId = senderId,
+        text = text,
+        photoFileIds = photoFileIds,
+        attachments = attachments,
+        chatType = chatType,
+    )
 }

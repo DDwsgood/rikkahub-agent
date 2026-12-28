@@ -1274,7 +1274,7 @@ mDNS 地址：使用 .local 主机名，同一网络中的其他设备可通过�
   <string name="setting_page_telegram">Telegram 机器人</string>
   <string name="setting_page_telegram_boot_note">启动后，机器人也会在设备开机时自动启动。</string>
   <string name="setting_page_telegram_default_chat">默认聊天</string>
-  <string name="setting_page_telegram_default_chat_desc">当大模型省略 chat_id 时（例如定时任务提醒），外发消息的去向。使用你的 Telegram 数字用户 ID。</string>
+  <string name="setting_page_telegram_default_chat_desc">当大模型省略 chat_id 时（例如定时任务提醒），外发消息的去向。填写你的 Telegram 数字用户 ID，或你控制的群组/聊天 ID。通知转发仅当该聊天也在“允许的用户 / 聊天 ID”中时才会发送。</string>
   <string name="setting_page_telegram_desc">将大模型作为 Telegram 机器人运行 — 从任何设备远程与它聊天。</string>
   <string name="setting_page_telegram_no_token_toast">请先设置机器人 Token。</string>
   <string name="setting_page_telegram_start">启动</string>
@@ -1284,8 +1284,9 @@ mDNS 地址：使用 .local 主机名，同一网络中的其他设备可通过�
   <string name="setting_page_telegram_stop">停止</string>
   <string name="setting_page_telegram_token">机器人 Token</string>
   <string name="setting_page_telegram_token_desc">来自 @BotFather。必须停止机器人才能编辑。</string>
-  <string name="setting_page_telegram_whitelist">允许的聊天 ID</string>
-  <string name="setting_page_telegram_whitelist_desc">用逗号分隔。留空 = 不允许任何人。用 @userinfobot 查找你的 ID。</string>
+  <string name="setting_page_telegram_whitelist">允许的用户 / 聊天 ID</string>
+  <string name="setting_page_telegram_whitelist_desc">用逗号分隔的数字 ID。留空 = 不允许任何人。私聊：你的用户 ID 或该私聊 ID 可放行。群组/超级群组：只有用户 ID 在白名单中的发送者才能触发机器人、切换模型或审批工具——仅添加群组聊天 ID 不会授权群成员。可用 @userinfobot 查找你的用户 ID。</string>
+  <string name="setting_page_telegram_group_warning">群组安全提示：仅把群组聊天 ID 加入白名单不会允许任意群成员操作机器人。请逐个添加可信成员的用户 ID。群聊中禁用“始终允许”和配置类工具审批，这些授权只能在私聊中授予。</string>
   <string name="setting_page_tool_approvals">工具授权</string>
   <string name="setting_page_tool_approvals_empty">尚未授予任何工具“始终允许”。机器人在运行任何有副作用的工具前都会询问。</string>
   <string name="setting_page_tool_approvals_header">以下工具在本设备上运行时永不询问。如果你不再信任模型拥有此能力，请撤销。</string>

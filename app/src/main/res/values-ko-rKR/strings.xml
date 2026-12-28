@@ -1190,7 +1190,7 @@ mDNS 주소: .local 호스트네임을 사용하며, IP를 몰라도 같은 네�
   <string name="setting_page_telegram">Telegram 봇</string>
   <string name="setting_page_telegram_boot_note">시작하면 봇은 기기 부팅 시에도 자동으로 시작됩니다.</string>
   <string name="setting_page_telegram_default_chat">기본 채팅</string>
-  <string name="setting_page_telegram_default_chat_desc">LLM이 chat_id를 생략할 때(예: cron 작업 알림) 발신 메시지가 가는 곳. 본인의 Telegram 숫자 사용자 ID를 사용하세요.</string>
+  <string name="setting_page_telegram_default_chat_desc">LLM이 chat_id를 생략할 때(예: cron 알림) 발신 메시지가 가는 곳. 본인의 Telegram 숫자 사용자 ID 또는 관리하는 그룹/채팅 ID를 사용하세요. 알림 전달은 이 채팅이 허용 사용자/채팅 ID에도 있을 때만 전송됩니다.</string>
   <string name="setting_page_telegram_desc">LLM을 Telegram 봇으로 실행 — 어떤 기기에서든 원격으로 대화하세요.</string>
   <string name="setting_page_telegram_no_token_toast">먼저 봇 토큰을 설정하세요.</string>
   <string name="setting_page_telegram_start">시작</string>
@@ -1200,8 +1200,9 @@ mDNS 주소: .local 호스트네임을 사용하며, IP를 몰라도 같은 네�
   <string name="setting_page_telegram_stop">중지</string>
   <string name="setting_page_telegram_token">봇 토큰</string>
   <string name="setting_page_telegram_token_desc">@BotFather에서 가져옵니다. 편집하려면 봇을 중지해야 합니다.</string>
-  <string name="setting_page_telegram_whitelist">허용된 채팅 ID</string>
-  <string name="setting_page_telegram_whitelist_desc">쉼표로 구분. 비어 있음 = 아무도 허용 안 함. @userinfobot으로 본인 ID를 확인하세요.</string>
+  <string name="setting_page_telegram_whitelist">허용된 사용자 / 채팅 ID</string>
+  <string name="setting_page_telegram_whitelist_desc">쉼표로 구분한 숫자 ID. 비어 있음 = 아무도 허용 안 함. 비공개 채팅에서는 사용자 ID 또는 채팅 ID로 허용됩니다. 그룹/슈퍼그룹에서는 사용자 ID가 허용 목록에 있는 발신자만 봇을 실행하거나 모델을 전환하거나 도구를 승인할 수 있습니다. 그룹 채팅 ID만 추가해도 구성원은 허용되지 않습니다. @userinfobot으로 본인 ID를 확인하세요.</string>
+  <string name="setting_page_telegram_group_warning">그룹 안전: 그룹 채팅 ID만 추가해도 구성원이 봇을 조작할 수는 없습니다. 신뢰하는 구성원의 사용자 ID를 추가하세요. 그룹에서는 항상 허용 및 설정 도구 승인이 비활성화되며 비공개 채팅에서만 부여할 수 있습니다.</string>
   <string name="setting_page_tool_approvals">도구 승인</string>
   <string name="setting_page_tool_approvals_empty">아직 “항상 허용”이 부여된 도구가 없습니다. 봇은 부작용이 있는 도구를 실행하기 전에 묻습니다.</string>
   <string name="setting_page_tool_approvals_header">아래 도구는 이 기기에서 절대 묻지 않고 실행됩니다. 모델에게 이 기능을 맡기는 것을 더 이상 신뢰하지 않으면 취소하세요.</string>

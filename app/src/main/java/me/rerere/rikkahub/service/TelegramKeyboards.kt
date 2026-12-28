@@ -9,6 +9,7 @@ import kotlinx.serialization.json.put
 import me.rerere.ai.provider.Model
 import me.rerere.ai.provider.ModelType
 import me.rerere.ai.provider.ProviderSetting
+import me.rerere.rikkahub.data.telegram.TelegramChatType
 import me.rerere.rikkahub.data.telegram.TelegramHtmlRenderer
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicInteger
@@ -43,6 +44,10 @@ const val ESCALATION_ACTION_ALLOW_ONCE: String = "a"
 const val ESCALATION_ACTION_ALLOW_GLOBAL: String = "g"
 const val ESCALATION_ACTION_DENY: String = "d"
 const val ESCALATION_ACTION_OPTION_PREFIX: String = "o"
+
+/** Global capability grants are restricted to private chats; groups only get once/deny. */
+internal fun isEscalationActionAllowedInChat(chatType: TelegramChatType, action: String): Boolean =
+    action != ESCALATION_ACTION_ALLOW_GLOBAL || chatType == TelegramChatType.PRIVATE
 
 internal object EscalationPickRegistry {
     /** Prompt buttons older than this are treated as expired and evicted. */
@@ -254,15 +259,23 @@ internal object ProviderPickRegistry {
 }
 
 /**
- * Build the tool-approval inline keyboard. Two rows:
- *  - Row 1: ✅ Allow (always) + ∞ Always Allow (only when ToolApprovalDefaults
- *    permits — privilege-escalation surfaces like mcp_add and skill_install_* opt out
- *    of the always-allow path).
- *  - Row 2: 💬 Allow for this chat + ❌ Deny.
+ * Build the tool-approval inline keyboard. In private chats there are two rows:
+ *  - Row 1: ✅ Allow + ∞ Always Allow (only when ToolApprovalDefaults permits — privilege-
+ *    escalation surfaces like mcp_add and skill_install_* opt out of the always-allow path).
+ *  - Row 2: 💬 Allow for this conversation + ❌ Deny.
+ *
+ * In groups/supergroups only ✅ Allow + ❌ Deny are shown: conversation-scoped and global
+ * standing grants are restricted to private chats (also enforced server-side on callback).
  */
-internal fun buildApprovalKeyboard(toolCallId: String, toolName: String? = null): JsonObject = buildJsonObject {
-    val allowAlways = toolName == null ||
+internal fun buildApprovalKeyboard(
+    toolCallId: String,
+    toolName: String? = null,
+    chatType: TelegramChatType = TelegramChatType.PRIVATE,
+): JsonObject = buildJsonObject {
+    val allowsStandingGrant = toolName == null ||
         me.rerere.rikkahub.data.ai.tools.ToolApprovalDefaults.allowsAlwaysAllow(toolName)
+    val allowAlways = chatType == TelegramChatType.PRIVATE && allowsStandingGrant
+    val allowConversation = chatType == TelegramChatType.PRIVATE && allowsStandingGrant
     put("inline_keyboard", buildJsonArray {
         // Row 1: positive scopes
         addJsonArray {
@@ -277,11 +290,13 @@ internal fun buildApprovalKeyboard(toolCallId: String, toolName: String? = null)
                 }
             }
         }
-        // Row 2: chat-scope + deny
+        // Row 2: conversation-scope (private only) + deny
         addJsonArray {
-            addJsonObject {
-                put("text", "💬 Allow for this chat")
-                put("callback_data", "$APPROVAL_CB_PREFIX${APPROVAL_CB_CHAT}:$toolCallId")
+            if (allowConversation) {
+                addJsonObject {
+                    put("text", "💬 Allow for this conversation")
+                    put("callback_data", "$APPROVAL_CB_PREFIX${APPROVAL_CB_CHAT}:$toolCallId")
+                }
             }
             addJsonObject {
                 put("text", "❌ Deny")

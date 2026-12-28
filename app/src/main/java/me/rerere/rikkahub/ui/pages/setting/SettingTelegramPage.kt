@@ -225,7 +225,16 @@ fun SettingTelegramPage() {
                     )
                     item(
                         headlineContent = { Text(stringResource(R.string.setting_page_telegram_whitelist)) },
-                        supportingContent = { Text(stringResource(R.string.setting_page_telegram_whitelist_desc)) },
+                        supportingContent = {
+                            Column {
+                                Text(stringResource(R.string.setting_page_telegram_whitelist_desc))
+                                Text(
+                                    text = stringResource(R.string.setting_page_telegram_group_warning),
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.error,
+                                )
+                            }
+                        },
                         trailingContent = {
                             TextField(
                                 value = whitelistText,

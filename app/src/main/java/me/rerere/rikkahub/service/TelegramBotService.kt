@@ -72,18 +72,27 @@ import me.rerere.rikkahub.data.repository.TaskSessionRepository
 import me.rerere.rikkahub.data.repository.TelegramChatRepository
 import me.rerere.rikkahub.data.telegram.AttachmentKind
 import me.rerere.rikkahub.data.telegram.TelegramApiException
+import me.rerere.rikkahub.data.telegram.TelegramApprovalScopeChoice
+import me.rerere.rikkahub.data.telegram.TelegramAuthGate
 import me.rerere.rikkahub.data.telegram.TelegramBotClient
+import me.rerere.rikkahub.data.telegram.TelegramBotConfig
 import me.rerere.rikkahub.data.telegram.TelegramBotPreferences
 import me.rerere.rikkahub.data.telegram.TelegramCallbackQuery
+import me.rerere.rikkahub.data.telegram.TelegramChatType
 import me.rerere.rikkahub.data.telegram.TelegramHtmlRenderer
 import me.rerere.rikkahub.data.telegram.TelegramIncomingMessage
 import me.rerere.rikkahub.data.telegram.TelegramMyChatMember
 import me.rerere.rikkahub.data.telegram.TelegramTokenFormatException
 import me.rerere.rikkahub.data.telegram.TelegramUpdateIdDeduper
 import me.rerere.rikkahub.data.telegram.advanceTelegramOffset
+import me.rerere.rikkahub.data.telegram.isTelegramApprovalScopeAllowed
+import me.rerere.rikkahub.data.telegram.isTelegramAuthorized
+import me.rerere.rikkahub.data.telegram.isTelegramChatRevokedOnWhitelistChange
+import me.rerere.rikkahub.data.telegram.isTelegramToolApprovalAllowed
 import me.rerere.rikkahub.data.telegram.parseCallbackQuery
 import me.rerere.rikkahub.data.telegram.parseIncoming
 import me.rerere.rikkahub.data.telegram.parseMyChatMember
+import me.rerere.rikkahub.data.telegram.shouldDeleteTelegramMappingOnWhitelistChange
 import me.rerere.rikkahub.data.telegram.telegramTokenFingerprint
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.buildJsonObject
@@ -179,6 +188,64 @@ class TelegramBotService : Service() {
      *  /new and /stop on shared MAIN_BOT_CONVERSATION_ID never cancel an unrelated phone turn. */
     internal val activeGenerationJobsByChat = java.util.concurrent.ConcurrentHashMap<Long, Job>()
 
+    /**
+     * Live authorization gate: always re-reads DataStore (never trusts the poll-cycle cfg
+     * snapshot) and tracks per-chat revocation generations so in-flight handlers cannot write
+     * back mappings or send messages after whitelist revocation / disable.
+     */
+    private val authGate = TelegramAuthGate { prefs.current() }
+    private val lastAuthorizedSenderByChat = java.util.concurrent.ConcurrentHashMap<Long, Long>()
+
+    private fun authEpochFor(chatId: Long): Long = authGate.generationFor(chatId)
+
+    private fun bumpAuthEpoch(chatId: Long) {
+        authGate.bumpGeneration(chatId)
+    }
+
+    private fun recordAuthorizedActor(chatId: Long, senderId: Long?) {
+        if (senderId != null) lastAuthorizedSenderByChat[chatId] = senderId
+    }
+
+    private suspend fun authorizeActorNow(
+        chatType: TelegramChatType,
+        chatId: Long,
+        senderId: Long?,
+        expectedGeneration: Long? = null,
+    ): TelegramBotConfig? {
+        val cfg = authGate.currentAuthorizedConfig(
+            chatType = chatType,
+            chatId = chatId,
+            senderId = senderId,
+            expectedGeneration = expectedGeneration,
+        ) ?: return null
+        recordAuthorizedActor(chatId, senderId)
+        return cfg
+    }
+
+    private suspend fun authorizeIncomingActorNow(
+        m: TelegramIncomingMessage,
+        expectedGeneration: Long? = null,
+    ): TelegramBotConfig? = authorizeActorNow(m.chatType, m.chatId, m.senderId, expectedGeneration)
+
+    internal suspend fun authorizeCallbackNow(cq: TelegramCallbackQuery): TelegramBotConfig? =
+        authorizeActorNow(cq.chatType, cq.chatId, cq.senderId)
+
+    private suspend fun isActorStillAuthorizedForConversation(
+        m: TelegramIncomingMessage,
+        convId: Uuid,
+        epoch: Long,
+    ): Boolean {
+        if (authEpochFor(m.chatId) != epoch) return false
+        if (authorizeIncomingActorNow(m, epoch) == null) return false
+        if (convId == MAIN_BOT_CONVERSATION_ID) {
+            val settings = loadedSettingsOrNull() ?: return false
+            if (!settings.telegramUnifiedMainThread) return false
+        }
+        val currentMapping = me.rerere.rikkahub.utils.runSuspendCatching { chatRepo.getByChatId(m.chatId) }
+            .getOrNull() ?: return false
+        return currentMapping.conversationId == convId.toString() && authEpochFor(m.chatId) == epoch
+    }
+
     /** Real persisted settings only; a warm cached value is acceptable, dummy is never returned. */
     private suspend fun loadedSettingsOrNull(): Settings? =
         me.rerere.rikkahub.utils.runSuspendCatching { settingsStore.awaitLoadedSettings() }
@@ -186,14 +253,17 @@ class TelegramBotService : Service() {
             ?.takeIf { !it.init }
             ?: settingsStore.settingsFlow.value.takeIf { !it.init }
 
+    /** Chat-level authorization used by outbound/pump paths (no sender context available):
+     *  requires a usable config, the target chat id in the whitelist, and a live mapping. */
     private suspend fun isChatStillAuthorizedForConversation(chatId: Long, convId: Uuid): Boolean {
-        val cfg = runCatching { prefs.flow.first() }.getOrNull() ?: return false
-        if (!cfg.enabled || chatId !in cfg.whitelist) return false
+        val cfg = me.rerere.rikkahub.utils.runSuspendCatching { prefs.current() }.getOrNull() ?: return false
+        if (!cfg.isUsable || chatId !in cfg.whitelist) return false
         if (convId == MAIN_BOT_CONVERSATION_ID) {
             val settings = loadedSettingsOrNull() ?: return false
             if (!settings.telegramUnifiedMainThread) return false
         }
-        val currentMapping = runCatching { chatRepo.getByChatId(chatId) }.getOrNull() ?: return false
+        val currentMapping = me.rerere.rikkahub.utils.runSuspendCatching { chatRepo.getByChatId(chatId) }
+            .getOrNull() ?: return false
         return currentMapping.conversationId == convId.toString()
     }
 
@@ -441,6 +511,13 @@ class TelegramBotService : Service() {
     }.trimEnd()
 
     private suspend fun handleEscalationCallback(cq: TelegramCallbackQuery) {
+        // Re-read live config at entry (never trust the poll-cycle snapshot): revoked chats /
+        // disabled bots / non-whitelisted group members must not resolve escalations.
+        if (authorizeCallbackNow(cq) == null) {
+            android.util.Log.w(TAG, "handleEscalationCallback: dropping non-authorized escalation callback")
+            runCatching { client.answerCallbackQuery(cq.callbackQueryId) }
+            return
+        }
         val rest = cq.data.removePrefix(ESCALATION_CB_PREFIX)
         val parts = rest.split(":", limit = 2)
         if (parts.size != 2) {
@@ -449,6 +526,10 @@ class TelegramBotService : Service() {
         }
         val token = parts[0]
         val action = parts[1]
+        if (!isEscalationActionAllowedInChat(cq.chatType, action)) {
+            client.answerCallbackQuery(cq.callbackQueryId, "Global grants are only allowed in private chats")
+            return
+        }
         val target = EscalationPickRegistry.resolve(token) ?: run {
             client.answerCallbackQuery(cq.callbackQueryId, "approval prompt expired")
             return
@@ -886,6 +967,41 @@ class TelegramBotService : Service() {
      * [Settings.telegramUnifiedMainThread] or revokes a chat ID from the Telegram whitelist,
      * so no further background outputs can leak into revoked or disconnected chats.
      */
+    private fun forgetForwardedEscalationsForChat(chatId: Long) {
+        val staleEscalations = forwardedEscalations.entries
+            .filter { it.value.chatId == chatId }
+            .map { it.key to it.value.token }
+        staleEscalations.forEach { (key, token) ->
+            forwardedEscalations.remove(key)
+            EscalationPickRegistry.remove(token)
+        }
+    }
+
+    /**
+     * Cancel only the Telegram-owned turn for [chatId] and clear per-chat interaction state.
+     * Uses [ChatService.stopGenerationForOwnedTurn] so a phone-owned turn sharing
+     * MAIN_BOT_CONVERSATION_ID is never stopped.
+     */
+    private suspend fun cancelActiveTelegramTurnForChat(chatId: Long, convId: Uuid?) {
+        val ownedJob = activeGenerationJobsByChat.remove(chatId)
+        ownedJob?.cancel()
+        turnJobs.remove(chatId)?.let { job -> runCatching { job.cancel() } }
+        if (convId != null) {
+            me.rerere.rikkahub.utils.runSuspendCatching {
+                chatService.stopGenerationForOwnedTurn(
+                    conversationId = convId,
+                    ownedJob = ownedJob,
+                    requestingTelegramChatId = chatId,
+                )
+            }.onFailure { err ->
+                android.util.Log.w(TAG, "config-unbind: failed to stop owned turn", err)
+            }
+        }
+        ApprovalPromptRegistry.clearChat(chatId)
+        clearClarifyForChat(chatId)
+        forgetForwardedEscalationsForChat(chatId)
+    }
+
     private suspend fun watchConfigChangesForImmediateUnbind() {
         kotlinx.coroutines.coroutineScope {
             launch {
@@ -894,7 +1010,15 @@ class TelegramBotService : Service() {
                     .distinctUntilChanged()
                     .collect { unified ->
                         if (!unified) {
-                            runCatching {
+                            val affected = me.rerere.rikkahub.utils.runSuspendCatching {
+                                chatRepo.listByConversationId(MAIN_BOT_CONVERSATION_ID.toString())
+                            }.getOrDefault(emptyList())
+                            for (row in affected) {
+                                bumpAuthEpoch(row.chatId)
+                                val convId = runCatching { Uuid.parse(row.conversationId) }.getOrNull()
+                                cancelActiveTelegramTurnForChat(row.chatId, convId)
+                            }
+                            me.rerere.rikkahub.utils.runSuspendCatching {
                                 chatRepo.deleteByConversationId(MAIN_BOT_CONVERSATION_ID.toString())
                             }.onFailure { err ->
                                 android.util.Log.w(TAG, "config-unbind: failed to clear main-bot mappings", err)
@@ -903,28 +1027,54 @@ class TelegramBotService : Service() {
                     }
             }
             launch {
+                var previousEnabled: Boolean? = null
                 prefs.flow
-                    .map { it.whitelist }
+                    .map { it.enabled to it.whitelist }
                     .distinctUntilChanged()
-                    .collect { whitelist ->
-                        runCatching {
-                            val allMappings = chatRepo.listAll()
-                            for (row in allMappings) {
-                                if (row.chatId !in whitelist) {
-                                    chatRepo.deleteByChatId(row.chatId)
-                                    isolatedScratchpadChats.remove(row.chatId)
-                                    ApprovalPromptRegistry.clearChat(row.chatId)
-                                    val staleEscalations = forwardedEscalations.entries
-                                        .filter { it.value.chatId == row.chatId }
-                                        .map { it.key to it.value.token }
-                                    staleEscalations.forEach { (key, token) ->
-                                        forwardedEscalations.remove(key)
-                                        EscalationPickRegistry.remove(token)
-                                    }
+                    .collect { (enabled, whitelist) ->
+                        val becameDisabled = previousEnabled == true && !enabled
+                        previousEnabled = enabled
+                        val rows = me.rerere.rikkahub.utils.runSuspendCatching { chatRepo.listAll() }
+                            .getOrDefault(emptyList())
+                        val candidateChats = buildSet {
+                            rows.forEach { add(it.chatId) }
+                            lastAuthorizedSenderByChat.keys.forEach { add(it) }
+                        }
+                        val revokedChats = candidateChats.filter { chatId ->
+                            isTelegramChatRevokedOnWhitelistChange(
+                                chatId = chatId,
+                                whitelist = whitelist,
+                                lastAuthorizedSenderId = lastAuthorizedSenderByChat[chatId],
+                            )
+                        }
+                        for (chatId in revokedChats) {
+                            val row = rows.firstOrNull { it.chatId == chatId }
+                            val convId = row?.conversationId?.let { runCatching { Uuid.parse(it) }.getOrNull() }
+                            bumpAuthEpoch(chatId)
+                            isolatedScratchpadChats.remove(chatId)
+                            lastAuthorizedSenderByChat.remove(chatId)
+                            cancelActiveTelegramTurnForChat(chatId, convId)
+                            if (shouldDeleteTelegramMappingOnWhitelistChange(chatId, whitelist)) {
+                                me.rerere.rikkahub.utils.runSuspendCatching {
+                                    chatRepo.deleteByChatId(chatId)
+                                }.onFailure { err ->
+                                    android.util.Log.w(TAG, "config-unbind: failed to delete revoked mapping", err)
                                 }
                             }
-                        }.onFailure { err ->
-                            android.util.Log.w(TAG, "config-unbind: failed to prune revoked chats", err)
+                        }
+                        if (becameDisabled) {
+                            val activeChats = buildSet {
+                                rows.forEach { add(it.chatId) }
+                                turnJobs.keys.forEach { add(it) }
+                                activeGenerationJobsByChat.keys.forEach { add(it) }
+                                whitelist.forEach { add(it) }
+                            }
+                            for (chatId in activeChats) {
+                                bumpAuthEpoch(chatId)
+                                val row = rows.firstOrNull { it.chatId == chatId }
+                                val convId = row?.conversationId?.let { runCatching { Uuid.parse(it) }.getOrNull() }
+                                cancelActiveTelegramTurnForChat(chatId, convId)
+                            }
                         }
                     }
             }
@@ -940,8 +1090,8 @@ class TelegramBotService : Service() {
             if (event.origin == ChatService.TurnOrigin.TELEGRAM && convId in activeHandleIncomingConvs) {
                 return@collect
             }
-            val cfg = runCatching { prefs.flow.first() }.getOrNull() ?: return@collect
-            if (!cfg.enabled || cfg.whitelist.isEmpty()) return@collect
+            val cfg = me.rerere.rikkahub.utils.runSuspendCatching { prefs.current() }.getOrNull() ?: return@collect
+            if (!cfg.isUsable || cfg.whitelist.isEmpty()) return@collect
             val settings = loadedSettingsOrNull() ?: return@collect
             val isMainBotConv = convId == MAIN_BOT_CONVERSATION_ID
 
@@ -1028,16 +1178,21 @@ class TelegramBotService : Service() {
     private suspend fun handleMyChatMember(update: TelegramMyChatMember) {
         val terminal = update.newStatus == "kicked" || update.newStatus == "left"
         if (!terminal) return
+        bumpAuthEpoch(update.chatId)
+        val row = me.rerere.rikkahub.utils.runSuspendCatching { chatRepo.getByChatId(update.chatId) }.getOrNull()
+        val convId = row?.conversationId?.let { runCatching { Uuid.parse(it) }.getOrNull() }
+        cancelActiveTelegramTurnForChat(update.chatId, convId)
         // Cancel any parked turn for this chat so the per-chat mutex releases.
         turnJobs.remove(update.chatId)?.let { runCatching { it.cancelAndJoin() } }
+        lastAuthorizedSenderByChat.remove(update.chatId)
         // Drop the chat -> conversation mapping. Conversation rows stay in the DB so the
         // user can still browse history in-app; only the Telegram routing breaks.
         isolatedScratchpadChats.remove(update.chatId)
-        runCatching { chatRepo.deleteByChatId(update.chatId) }
+        me.rerere.rikkahub.utils.runSuspendCatching { chatRepo.deleteByChatId(update.chatId) }
         // Stale approval keyboards in this chat are now orphan; their messageIds belong to
         // a chat we can no longer edit. Drop them from the registry so no future cancellation
         // sweep tries (and fails) to edit them.
-        runCatching { ApprovalPromptRegistry.clearChat(update.chatId) }
+        ApprovalPromptRegistry.clearChat(update.chatId)
     }
 
     /**
@@ -1075,27 +1230,29 @@ class TelegramBotService : Service() {
         }
     }
 
+    @Suppress("UNUSED_PARAMETER")
     private suspend fun handleIncoming(
-        cfg: me.rerere.rikkahub.data.telegram.TelegramBotConfig,
+        cfg: TelegramBotConfig,
         m: TelegramIncomingMessage,
     ) {
         val sender = m.senderId ?: run {
             android.util.Log.w(TAG, "handleIncoming: dropping — no sender id")
             return
         }
-        // Strict whitelist: nobody is allowed unless their sender_id (or the chat_id, for
-        // group routing) appears in cfg.whitelist. An empty whitelist drops everything —
-        // that matches the UI's "Empty = nobody" promise. Without this, a freshly-enabled
-        // bot whose owner forgot to fill in the whitelist would happily accept messages
-        // from any random Telegram user who knows the bot's @username.
-        if (sender !in cfg.whitelist && m.chatId !in cfg.whitelist) {
-            android.util.Log.w(TAG, "handleIncoming: dropping — sender=$sender chat=${m.chatId} not in whitelist=${cfg.whitelist}")
-            // Stash the rejected sender so the foreground notification + UI can surface it.
-            // First-time setup needs SOME way to discover the user's own chat_id, since
-            // BotFather doesn't give it to you and the strict-whitelist policy means you
-            // can't "just send a message and check the logs" anymore.
-            RejectedSenderLog.record(sender, m.chatId)
-            updateForegroundNotification()
+        // P1-07: never trust the poll-cycle cfg snapshot. Re-read the live persisted config
+        // and require enabled + non-blank token + chat-type-aware actor authorization.
+        val entryCfg = authorizeIncomingActorNow(m)
+        if (entryCfg == null) {
+            val live = me.rerere.rikkahub.utils.runSuspendCatching { prefs.current() }.getOrNull()
+            if (live != null && live.isUsable &&
+                !isTelegramAuthorized(m.chatType, m.chatId, sender, live.whitelist)
+            ) {
+                // Stash the rejected sender so the foreground notification + UI can surface
+                // it for first-time bootstrap. Never log the full whitelist or message text.
+                RejectedSenderLog.record(sender, m.chatId)
+                updateForegroundNotification()
+            }
+            android.util.Log.w(TAG, "handleIncoming: dropping unauthorized/disabled update (chatType=${m.chatType})")
             return
         }
         // Built-in slash commands. These are handled entirely on-device — they never reach
@@ -1103,9 +1260,19 @@ class TelegramBotService : Service() {
         // they are NOT serialized behind any in-flight LLM call: that's what makes /stop
         // and /new actually responsive while a long generation is running.
         if (m.text.startsWith("/")) {
+            // Re-check right before command dispatch so a whitelist revocation or disable
+            // that raced the entry check cannot execute /model, /stream, /new, /doctor, etc.
+            val commandCfg = authorizeIncomingActorNow(m)
+            if (commandCfg == null) {
+                android.util.Log.w(TAG, "handleIncoming: dropping slash command after authorization recheck")
+                return
+            }
             if (handleChannelRoutingCommand(m)) return
-            if (handleBuiltInCommand(cfg, m)) return
+            if (handleBuiltInCommand(commandCfg, m)) return
         }
+
+        // Re-check immediately before clarify/text handling and the LLM path.
+        if (authorizeIncomingActorNow(m) == null) return
 
         // A pending interactive ask_user question awaiting a free-form reply consumes this
         // message as its answer (feeding it back to the parked generation) instead of starting
@@ -1136,6 +1303,9 @@ class TelegramBotService : Service() {
             if (mappedConvId != null && chatService.getWaitingForTasksFlow(mappedConvId).value != null) {
                 val steerParts = buildInboundMessageParts(m)
                 if (steerParts.isNotEmpty()) {
+                    // Re-verify after async photo/attachment download: revocation during the
+                    // download must not steer or deliver into the conversation.
+                    if (authorizeIncomingActorNow(m) == null) return
                     // Re-verify after async photo/attachment download: only steer if the turn is
                     // STILL idling in task_wait with an active generation job; never fall back to
                     // headless ChatService.sendMessage (which would drop Telegram reply routing).
@@ -1194,6 +1364,7 @@ class TelegramBotService : Service() {
                 acquired = mutex.tryLock()
             }
             if (!acquired) {
+                if (authorizeIncomingActorNow(m) == null) return
                 try {
                     client.sendMessage(
                         chatId = m.chatId,
@@ -1244,25 +1415,32 @@ class TelegramBotService : Service() {
      * poll loop is still free to receive new messages and dispatch /stop into its own
      * coroutine, which calls chatService.stopGeneration(convId) and unblocks us.
      */
+    @Suppress("UNUSED_PARAMETER")
     private suspend fun handleLlmTurn(
-        cfg: me.rerere.rikkahub.data.telegram.TelegramBotConfig,
+        cfg: TelegramBotConfig,
         m: TelegramIncomingMessage,
         prebuiltParts: List<UIMessagePart>? = null,
+        epoch: Long? = null,
     ) {
-        val (convId, wasCreated) = lookupOrCreateConversation(cfg, m.chatId)
+        val turnEpoch = epoch ?: authEpochFor(m.chatId)
+        val freshCfg = authorizeIncomingActorNow(m, turnEpoch) ?: return
+        val (convId, wasCreated) = lookupOrCreateConversation(freshCfg, m, turnEpoch) ?: return
         conversationMutexFor(convId).withLock {
-            handleLlmTurnLocked(cfg, m, convId, wasCreated, prebuiltParts)
+            val liveCfg = authorizeIncomingActorNow(m, turnEpoch) ?: return@withLock
+            handleLlmTurnLocked(liveCfg, m, convId, wasCreated, prebuiltParts, turnEpoch)
         }
     }
 
     private suspend fun handleLlmTurnLocked(
-        cfg: me.rerere.rikkahub.data.telegram.TelegramBotConfig,
+        cfg: TelegramBotConfig,
         m: TelegramIncomingMessage,
         convId: Uuid,
         wasCreated: Boolean,
         prebuiltParts: List<UIMessagePart>? = null,
+        epoch: Long = authEpochFor(m.chatId),
     ) {
-        android.util.Log.i(TAG, "handleIncoming: routing to conv=$convId wasCreated=$wasCreated text='${m.text.take(80)}' photos=${m.photoFileIds.size}")
+        if (!isActorStillAuthorizedForConversation(m, convId, epoch)) return
+        android.util.Log.i(TAG, "handleIncoming: routing to conv=$convId wasCreated=$wasCreated photos=${m.photoFileIds.size}")
         // UX: tell Telegram "the bot is typing" so the user sees activity while we generate.
         try { client.sendChatAction(m.chatId, "typing") } catch (_: Throwable) {}
         chatService.initializeConversation(convId)
@@ -1296,6 +1474,10 @@ class TelegramBotService : Service() {
             hasPhotoAttachment,
         )
         val parts = prebuiltParts ?: buildInboundMessageParts(m)
+        if (!isActorStillAuthorizedForConversation(m, convId, epoch)) {
+            HeadlessConversations.releaseBrowserHeadless(convId, browserHeadlessToken)
+            return
+        }
         // Snapshot the conversation BEFORE sending so the streaming render can ignore the
         // previous turn's assistant content. Without this baseline, getGenerationJobStateFlow
         // briefly emits null between turns and `first { it == null }` returns immediately;
@@ -1304,6 +1486,10 @@ class TelegramBotService : Service() {
         // before declaring it done.
         val baselineMessageCount = conversationRepo.getConversationById(convId)
             ?.currentMessages?.size ?: 0
+        if (!isActorStillAuthorizedForConversation(m, convId, epoch)) {
+            HeadlessConversations.releaseBrowserHeadless(convId, browserHeadlessToken)
+            return
+        }
 
         val turnHandle = chatService.startMessageTurn(
             conversationId = convId,
@@ -1331,6 +1517,26 @@ class TelegramBotService : Service() {
         // Fresh per-turn screenshot signal so the finalizer's "post the answer at the bottom"
         // decision reflects only THIS turn's auto-streamed photos.
         me.rerere.rikkahub.data.telegram.TelegramStreamSignal.reset(convId.toString())
+
+        // P1-07: re-verify immediately before sending the placeholder. If whitelist/chat auth
+        // was revoked after the turn started, cancel the owned generation job and release the
+        // headless token without sending anything or leaking the ledger row.
+        if (!isActorStillAuthorizedForConversation(m, convId, epoch)) {
+            turnHandle.job?.cancel()
+            turnHandle.job?.let { activeGenerationJobsByChat.remove(m.chatId, it) }
+            chatService.clearTurnAddendum(convId, expectedAddendum = turnSystemAddendum)
+            HeadlessConversations.releaseBrowserHeadless(convId, browserHeadlessToken)
+            me.rerere.rikkahub.utils.runSuspendCatching {
+                withContext(NonCancellable) {
+                    agentRunRepo.markTerminal(
+                        id = ledgerId,
+                        status = resolveTelegramLedgerStatus(turnCancelled = true, hasGenerationFailure = false),
+                        lastError = null,
+                    )
+                }
+            }
+            return
+        }
 
         // Send the streaming placeholder once. The per-iteration editJob below edits it
         // in place during active generation, then stops while we wait on the user (so we
@@ -1441,6 +1647,7 @@ class TelegramBotService : Service() {
                     // user's possibly-long approval wait, wasting battery and Telegram quota.
                     val typingJob = scope.launch {
                         while (kotlinx.coroutines.currentCoroutineContext()[Job]?.isActive == true) {
+                            if (!isActorStillAuthorizedForConversation(m, convId, epoch)) break
                             try { client.sendChatAction(m.chatId, "typing") } catch (_: Throwable) {}
                             delay(4_000)
                         }
@@ -1464,7 +1671,7 @@ class TelegramBotService : Service() {
                                     if (sinceLast >= STREAM_EDIT_MIN_GAP_MS) break
                                 }
                             }
-                            if (!isChatStillAuthorizedForConversation(m.chatId, convId)) break
+                            if (!isActorStillAuthorizedForConversation(m, convId, epoch)) break
                             val rendered = renderAssistantStream(convId, finalizing = false, baselineMessageCount, anchorUserNodeId)
                             if (rendered.isBlank() || rendered == lastSent) continue
                             val cappedRaw = truncateForLiveEdit(rendered, MAX_CHARS)
@@ -1507,19 +1714,49 @@ class TelegramBotService : Service() {
                 }
 
                 // Enumerate any tool calls now sitting in Pending for THIS turn only.
+                if (!isActorStillAuthorizedForConversation(m, convId, epoch)) {
+                    activeGenerationJobsByChat[m.chatId]?.cancel()
+                    turnCancelled = true
+                    break
+                }
                 val pendingTools = turnMessagesForAnchor(convId, baselineMessageCount, anchorUserNodeId)
                     .flatMap { it.parts.filterIsInstance<UIMessagePart.Tool>() }
                     .filter { it.isPending }
                 if (pendingTools.isEmpty()) break  // no approvals needed → done
 
                 for (tool in pendingTools) {
+                    if (!isActorStillAuthorizedForConversation(m, convId, epoch)) {
+                        activeGenerationJobsByChat[m.chatId]?.cancel()
+                        turnCancelled = true
+                        break
+                    }
                     if (tool.toolCallId in promptedToolCallIds) continue
                     promptedToolCallIds += tool.toolCallId
                     // ask_user is interactive, not a permission gate: render its questions as a
                     // clarify keyboard instead of an approve/deny card, and skip the failure
                     // circuit breaker (it collects an answer, it doesn't "fail").
                     if (tool.toolName == "ask_user") {
-                        scope.launch { startClarify(m.chatId, convId, tool) }
+                        scope.launch { startClarify(m, convId, tool, epoch) }
+                        continue
+                    }
+                    if (!isTelegramToolApprovalAllowed(m.chatType, tool.toolName)) {
+                        scope.launch {
+                            if (!isActorStillAuthorizedForConversation(m, convId, epoch)) return@launch
+                            chatService.handleToolApproval(
+                                conversationId = convId,
+                                toolCallId = tool.toolCallId,
+                                approved = false,
+                                reason = "Telegram configuration tools can only be approved in a private chat.",
+                                toolName = tool.toolName,
+                            )
+                            try {
+                                client.sendMessage(
+                                    chatId = m.chatId,
+                                    text = "🔒 <code>${TelegramHtmlRenderer.escape(tool.toolName)}</code> can only be approved in a private chat.",
+                                    parseMode = PARSE_MODE_HTML,
+                                )
+                            } catch (_: Throwable) {}
+                        }
                         continue
                     }
                     // Retry circuit breaker: if the same tool has already returned an
@@ -1531,6 +1768,7 @@ class TelegramBotService : Service() {
                     val recentFailures = recentFailedRunsOf(convId, tool.toolName, baselineMessageCount)
                     if (recentFailures >= 3) {
                         scope.launch {
+                            if (!isActorStillAuthorizedForConversation(m, convId, epoch)) return@launch
                             chatService.handleToolApproval(
                                 conversationId = convId,
                                 toolCallId = tool.toolCallId,
@@ -1548,7 +1786,7 @@ class TelegramBotService : Service() {
                         }
                         continue
                     }
-                    scope.launch { sendApprovalPrompt(m.chatId, tool) }
+                    scope.launch { sendApprovalPrompt(m, convId, tool, epoch) }
                 }
                 iteration++
                 // Loop back; the next first { it != null } waits indefinitely for the
@@ -1605,10 +1843,11 @@ class TelegramBotService : Service() {
             )
         }
 
-        // P1-07: Re-verify chat whitelist, unified main-thread toggle, and active mapping right
-        // before sending the final reply so mid-turn revocation immediately stops delivery.
-        if (!isChatStillAuthorizedForConversation(m.chatId, convId)) {
-            android.util.Log.i(TAG, "handleIncoming: chat=${m.chatId} no longer authorized for conv=$convId; aborting delivery")
+        // P1-07: Re-verify live actor authorization, unified main-thread toggle, revocation
+        // generation, and active mapping right before sending the final reply so mid-turn
+        // revocation/disable immediately stops delivery.
+        if (!isActorStillAuthorizedForConversation(m, convId, epoch)) {
+            android.util.Log.i(TAG, "handleIncoming: actor no longer authorized for conv=$convId; aborting delivery")
             return
         }
 
@@ -1629,6 +1868,11 @@ class TelegramBotService : Service() {
         val finalReply = resultFailureMessage?.takeIf { preparedFinal.text.isNotBlank() }
             ?.let { "${preparedFinal.text}\n\n${formatTelegramGenerationFailureMessage(it)}" }
             ?: preparedFinal.text
+        // Close the final render/prepare race: re-check right before the actual send branch.
+        if (!isActorStillAuthorizedForConversation(m, convId, epoch)) {
+            android.util.Log.i(TAG, "handleIncoming: actor revoked before final delivery; aborting")
+            return
+        }
         android.util.Log.i(
             TAG,
             "handleIncoming: finalizing ${finalReply.length} chars (+${preparedFinal.mediaAttachments.size} media) to chat=${m.chatId}",
@@ -1648,7 +1892,9 @@ class TelegramBotService : Service() {
                     TAG,
                     "handleIncoming: empty final reply (model finished with no text after tool calls) chat=${m.chatId}",
                 )
-                val rescued = tryRescueImageFromTurn(convId, baselineMessageCount, m.chatId)
+                val rescued = tryRescueImageFromTurn(convId, baselineMessageCount, m.chatId) {
+                    isActorStillAuthorizedForConversation(m, convId, epoch)
+                }
                 if (!rescued) {
                     // If generation failed (provider 4xx, network error, hardline block,
                     // internally-caught exception reported via SendMessageResult, etc.),
@@ -1852,11 +2098,15 @@ class TelegramBotService : Service() {
     }
 
     /** Returns (conversationId, wasCreated). wasCreated=true means the LLM hasn't seen
-     *  the Telegram context preamble yet for this chat. */
+     *  the Telegram context preamble yet for this chat. Returns null without creating a
+     *  conversation/mapping if the actor was revoked/disabled while the turn was in flight. */
     private suspend fun lookupOrCreateConversation(
-        cfg: me.rerere.rikkahub.data.telegram.TelegramBotConfig,
-        chatId: Long,
-    ): Pair<kotlin.uuid.Uuid, Boolean> {
+        cfg: TelegramBotConfig,
+        m: TelegramIncomingMessage,
+        epoch: Long,
+    ): Pair<kotlin.uuid.Uuid, Boolean>? {
+        val chatId = m.chatId
+        if (authorizeIncomingActorNow(m, epoch) == null) return null
         val settings = loadedSettingsOrNull() ?: error("Settings are unavailable")
         val existing = chatRepo.getByChatId(chatId)
         val existingUuid = existing?.let {
@@ -1873,22 +2123,33 @@ class TelegramBotService : Service() {
                 existingSessionKind = existingSessionKind,
             )
         ) {
+            if (authorizeIncomingActorNow(m, epoch) == null) return null
             ensureMainBotConversationAndSession(settings)
             val wasNewlyBound = validExistingUuid != MAIN_BOT_CONVERSATION_ID
             if (wasNewlyBound) {
                 val now = System.currentTimeMillis()
-                chatRepo.upsert(TelegramChatEntity(chatId, MAIN_BOT_CONVERSATION_ID.toString(), now, now))
+                val mapped = authGate.authorizeAndMutate(
+                    chatType = m.chatType,
+                    chatId = chatId,
+                    senderId = m.senderId,
+                    expectedGeneration = epoch,
+                ) {
+                    chatRepo.upsert(TelegramChatEntity(chatId, MAIN_BOT_CONVERSATION_ID.toString(), now, now))
+                }
+                if (!mapped) return null
             }
             return MAIN_BOT_CONVERSATION_ID to wasNewlyBound
         }
 
         if (existing != null) {
             if (validExistingUuid != null && validExistingUuid != MAIN_BOT_CONVERSATION_ID) {
+                if (authorizeIncomingActorNow(m, epoch) == null) return null
                 if (settings.botModeMigrated) {
                     ensureTelegramPackSessionRow(validExistingUuid, settings)
                 }
                 return validExistingUuid to false
             }
+            if (authorizeIncomingActorNow(m, epoch) == null) return null
             chatRepo.deleteByChatId(chatId) // dangling row or switching off main thread
         }
 
@@ -1909,9 +2170,23 @@ class TelegramBotService : Service() {
             assistantId = assistantUuid,
             newConversation = true,
         ).copy(title = title)
+        if (authorizeIncomingActorNow(m, epoch) == null) return null
         conversationRepo.insertConversation(conv)
         val now = System.currentTimeMillis()
-        chatRepo.upsert(TelegramChatEntity(chatId, convId.toString(), now, now))
+        val mapped = authGate.authorizeAndMutate(
+            chatType = m.chatType,
+            chatId = chatId,
+            senderId = m.senderId,
+            expectedGeneration = epoch,
+        ) {
+            chatRepo.upsert(TelegramChatEntity(chatId, convId.toString(), now, now))
+        }
+        if (!mapped) {
+            // Revoked mid-creation: remove the orphan conversation row and never create the
+            // telegram_chats mapping.
+            me.rerere.rikkahub.utils.runSuspendCatching { conversationRepo.deleteConversation(conv) }
+            return null
+        }
         if (isScratchpad || settings.botModeMigrated) {
             runCatching {
                 taskSessionRepo.upsert(
@@ -2329,9 +2604,14 @@ class TelegramBotService : Service() {
         }
     }
 
-    /** Begin an interactive ask_user prompt over Telegram. If the questions can't be parsed,
-     *  deny the call with an "ask in plain text" reason so the turn never hangs. */
-    private suspend fun startClarify(chatId: Long, convId: Uuid, tool: UIMessagePart.Tool) {
+    private suspend fun startClarify(
+        m: TelegramIncomingMessage,
+        convId: Uuid,
+        tool: UIMessagePart.Tool,
+        epoch: Long,
+    ) {
+        if (!isActorStillAuthorizedForConversation(m, convId, epoch)) return
+        val chatId = m.chatId
         val questions = parseClarifyQuestions(tool.input)
         if (questions.isEmpty()) {
             chatService.handleToolApproval(
@@ -2344,12 +2624,22 @@ class TelegramBotService : Service() {
             return
         }
         val entry = ClarifyPending(chatId, convId, tool.toolCallId, questions)
+        if (!isActorStillAuthorizedForConversation(m, convId, epoch)) return
         clarifyPending[tool.toolCallId] = entry
-        sendClarifyQuestion(entry)
+        val sent = sendClarifyQuestion(entry) { isActorStillAuthorizedForConversation(m, convId, epoch) }
+        if (!sent) {
+            clarifyPending.remove(tool.toolCallId, entry)
+        }
     }
 
-    private suspend fun sendClarifyQuestion(entry: ClarifyPending) {
-        val q = entry.questions.getOrNull(entry.currentIdx) ?: run { finalizeClarify(entry); return }
+    /** Returns true when the question was sent (or no send was needed); false when the
+     *  authorization callback denied delivery. */
+    private suspend fun sendClarifyQuestion(
+        entry: ClarifyPending,
+        authorize: suspend () -> Boolean = { true },
+    ): Boolean {
+        val q = entry.questions.getOrNull(entry.currentIdx) ?: run { finalizeClarify(entry); return true }
+        if (!authorize()) return false
         val header = if (entry.questions.size > 1)
             "❓ <b>Question ${entry.currentIdx + 1}/${entry.questions.size}</b>\n\n" else "❓ "
         val body = header + TelegramHtmlRenderer.escape(q.text)
@@ -2368,9 +2658,14 @@ class TelegramBotService : Service() {
             }.getOrNull()
         }
         entry.questionMessageId = res?.get("message_id")?.jsonPrimitive?.longOrNull
+        return true
     }
 
     private suspend fun handleClarifyCallback(cq: TelegramCallbackQuery) {
+        if (authorizeCallbackNow(cq) == null) {
+            runCatching { client.answerCallbackQuery(cq.callbackQueryId) }
+            return
+        }
         val parts = cq.data.removePrefix(CLARIFY_CB_PREFIX).split(":", limit = 3)
         if (parts.size != 3) { client.answerCallbackQuery(cq.callbackQueryId, "malformed"); return }
         val qIdx = parts[0].toIntOrNull()
@@ -2378,6 +2673,10 @@ class TelegramBotService : Service() {
         val toolCallId = parts[2]
         val entry = clarifyPending[toolCallId]
         if (entry == null) { client.answerCallbackQuery(cq.callbackQueryId, "question expired"); return }
+        if (entry.chatId != cq.chatId) {
+            client.answerCallbackQuery(cq.callbackQueryId, "question expired")
+            return
+        }
         if (qIdx != entry.currentIdx) { client.answerCallbackQuery(cq.callbackQueryId, "already answered"); return }
         val q = entry.questions.getOrNull(entry.currentIdx)
             ?: run { client.answerCallbackQuery(cq.callbackQueryId, "done"); return }
@@ -2396,7 +2695,7 @@ class TelegramBotService : Service() {
         val chosen = sel.toIntOrNull()?.let { q.options.getOrNull(it) }
         if (chosen == null) { client.answerCallbackQuery(cq.callbackQueryId, "unknown option"); return }
         client.answerCallbackQuery(cq.callbackQueryId, "✓ ${chosen.take(28)}")
-        recordAndAdvance(entry, q, chosen)
+        recordAndAdvance(entry, q, chosen) { authorizeCallbackNow(cq) != null }
     }
 
     /** Consume a free-form message as the answer to a clarify question awaiting text. Returns
@@ -2410,7 +2709,13 @@ class TelegramBotService : Service() {
         return true
     }
 
-    private suspend fun recordAndAdvance(entry: ClarifyPending, q: ClarifyQuestion, answer: String) {
+    private suspend fun recordAndAdvance(
+        entry: ClarifyPending,
+        q: ClarifyQuestion,
+        answer: String,
+        authorize: suspend () -> Boolean = { true },
+    ) {
+        if (!authorize()) return
         entry.answers[q.id] = answer
         // Clear the just-answered question's inline keyboard and show what was picked, so the
         // buttons don't linger looking still-tappable. Editing the text without a replyMarkup
@@ -2426,7 +2731,12 @@ class TelegramBotService : Service() {
             }
         }
         entry.currentIdx++
-        if (entry.currentIdx < entry.questions.size) sendClarifyQuestion(entry) else finalizeClarify(entry)
+        if (!authorize()) return
+        if (entry.currentIdx < entry.questions.size) {
+            sendClarifyQuestion(entry, authorize)
+        } else {
+            finalizeClarify(entry)
+        }
     }
 
     private fun finalizeClarify(entry: ClarifyPending) {
@@ -2453,9 +2763,14 @@ class TelegramBotService : Service() {
     }
 
     private suspend fun sendApprovalPrompt(
-        chatId: Long,
+        m: TelegramIncomingMessage,
+        convId: Uuid,
         tool: UIMessagePart.Tool,
+        epoch: Long,
     ) {
+        val chatId = m.chatId
+        if (!isActorStillAuthorizedForConversation(m, convId, epoch)) return
+        if (!isTelegramToolApprovalAllowed(m.chatType, tool.toolName)) return
         // MCP control tools render their args via a redacting helper so Authorization /
         // X-Api-Key / Cookie values never reach the chat. Workflow_* tools render their
         // approval message in human-readable form via WorkflowApprovalRenderer (with key-name
@@ -2543,12 +2858,13 @@ class TelegramBotService : Service() {
                 }
             }
         }
+        if (!isActorStillAuthorizedForConversation(m, convId, epoch)) return
         val res = try {
             client.sendMessage(
                 chatId = chatId,
                 text = text,
                 parseMode = PARSE_MODE_HTML,
-                replyMarkup = buildApprovalKeyboard(tool.toolCallId, tool.toolName),
+                replyMarkup = buildApprovalKeyboard(tool.toolCallId, tool.toolName, m.chatType),
             )
         } catch (e: Throwable) {
             android.util.Log.w(TAG, "approval prompt send failed", e)
@@ -2570,6 +2886,10 @@ class TelegramBotService : Service() {
      * see any models after picking a provider.
      */
     private suspend fun handleProviderPickCallback(cq: TelegramCallbackQuery) {
+        if (authorizeCallbackNow(cq) == null) {
+            runCatching { client.answerCallbackQuery(cq.callbackQueryId) }
+            return
+        }
         val s = loadedSettingsOrNull() ?: run {
             client.answerCallbackQuery(cq.callbackQueryId, "settings are unavailable")
             return
@@ -2661,6 +2981,10 @@ class TelegramBotService : Service() {
      * the picker message in place to show the new selection.
      */
     private suspend fun handleModelPickCallback(cq: TelegramCallbackQuery) {
+        if (authorizeCallbackNow(cq) == null) {
+            runCatching { client.answerCallbackQuery(cq.callbackQueryId) }
+            return
+        }
         val token = cq.data.removePrefix(MODEL_CB_PREFIX)
         val modelId = ModelPickRegistry.resolve(token) ?: run {
             client.answerCallbackQuery(cq.callbackQueryId, "model picker has expired — send /model again")
@@ -2678,6 +3002,10 @@ class TelegramBotService : Service() {
             return
         }
         val (provider, model) = match
+        if (authorizeCallbackNow(cq) == null) {
+            runCatching { client.answerCallbackQuery(cq.callbackQueryId) }
+            return
+        }
         settingsStore.update { settings ->
             val targetId = if (settings.botModeMigrated) {
                 me.rerere.rikkahub.data.datastore.DEFAULT_ASSISTANT_ID
@@ -2713,15 +3041,17 @@ class TelegramBotService : Service() {
      * retrying the delivery) but no work is done. callback_data format:
      * "apv:<scope>:<toolCallId>" / "mdl:<token>" / "mdp:<token>" / "dfix:<id>".
      */
+    @Suppress("UNUSED_PARAMETER")
     private suspend fun handleCallbackQuery(
-        cfg: me.rerere.rikkahub.data.telegram.TelegramBotConfig,
+        cfg: TelegramBotConfig,
         cq: TelegramCallbackQuery,
     ) {
         val cbStartMs = System.currentTimeMillis()
-        android.util.Log.i(TAG, "cb:${cq.callbackQueryId} START data=${cq.data} chat=${cq.chatId}")
-        val sender = cq.senderId
-        if (sender == null || (sender !in cfg.whitelist && cq.chatId !in cfg.whitelist)) {
-            android.util.Log.w(TAG, "handleCallbackQuery: dropping non-whitelisted sender=$sender chat=${cq.chatId}")
+        android.util.Log.i(TAG, "cb:${cq.callbackQueryId} START chatType=${cq.chatType}")
+        // P1-07/P1-08: re-read live config and authorize the actual sender (not just the
+        // chat id) for every callback, including callbacks in groups/supergroups.
+        if (authorizeCallbackNow(cq) == null) {
+            android.util.Log.w(TAG, "handleCallbackQuery: dropping non-authorized callback (chatType=${cq.chatType})")
             // ALWAYS ack, even when dropping. Spec requires answerCallbackQuery within
             // ~15 s or Telegram resends the tap multiple times — without this ack the
             // bot wastes a getUpdates round-trip on every retry. There is no probe-defence
@@ -2804,15 +3134,49 @@ class TelegramBotService : Service() {
                 return@withLock
             }
 
-            val (approved, scope, label) = when (scopeChar) {
-                APPROVAL_CB_ONCE -> Triple(true, ChatService.ApprovalScope.Once, "✅ Approved (once)")
-                APPROVAL_CB_CHAT -> Triple(true, ChatService.ApprovalScope.ChatScope, "💬 Approved (this chat)")
-                APPROVAL_CB_ALWAYS -> Triple(true, ChatService.ApprovalScope.Always, "∞ Approved (always)")
-                APPROVAL_CB_DENY -> Triple(false, ChatService.ApprovalScope.Once, "❌ Denied")
+            val scopeChoice = when (scopeChar) {
+                APPROVAL_CB_ONCE -> TelegramApprovalScopeChoice.ONCE
+                APPROVAL_CB_CHAT -> TelegramApprovalScopeChoice.CONVERSATION
+                APPROVAL_CB_ALWAYS -> TelegramApprovalScopeChoice.ALWAYS
+                APPROVAL_CB_DENY -> TelegramApprovalScopeChoice.DENY
                 else -> {
                     client.answerCallbackQuery(cq.callbackQueryId, "unknown scope")
                     return@withLock
                 }
+            }
+            if (!isTelegramToolApprovalAllowed(cq.chatType, toolName)) {
+                client.answerCallbackQuery(cq.callbackQueryId, "Configuration tools require approval in a private chat")
+                return@withLock
+            }
+            if (!isTelegramApprovalScopeAllowed(cq.chatType, scopeChoice)) {
+                client.answerCallbackQuery(cq.callbackQueryId, "Only available in private chats")
+                return@withLock
+            }
+            if (scopeChoice == TelegramApprovalScopeChoice.CONVERSATION ||
+                scopeChoice == TelegramApprovalScopeChoice.ALWAYS
+            ) {
+                if (!me.rerere.rikkahub.data.ai.tools.ToolApprovalDefaults.allowsAlwaysAllow(toolName)) {
+                    client.answerCallbackQuery(cq.callbackQueryId, "This tool requires per-call approval")
+                    return@withLock
+                }
+            }
+            // Re-check immediately before mutating approval state: revocation may have landed
+            // while waiting on the per-toolCallId mutex.
+            if (authorizeCallbackNow(cq) == null) {
+                runCatching { client.answerCallbackQuery(cq.callbackQueryId, "not authorized") }
+                return@withLock
+            }
+            val currentMapping = me.rerere.rikkahub.utils.runSuspendCatching { chatRepo.getByChatId(cq.chatId) }
+                .getOrNull()
+            if (currentMapping?.conversationId != convId.toString()) {
+                client.answerCallbackQuery(cq.callbackQueryId, "no active conversation")
+                return@withLock
+            }
+            val (approved, scope, label) = when (scopeChoice) {
+                TelegramApprovalScopeChoice.ONCE -> Triple(true, ChatService.ApprovalScope.Once, "✅ Approved (once)")
+                TelegramApprovalScopeChoice.CONVERSATION -> Triple(true, ChatService.ApprovalScope.ChatScope, "💬 Approved (conversation)")
+                TelegramApprovalScopeChoice.ALWAYS -> Triple(true, ChatService.ApprovalScope.Always, "∞ Approved (always)")
+                TelegramApprovalScopeChoice.DENY -> Triple(false, ChatService.ApprovalScope.Once, "❌ Denied")
             }
 
             // Ack the tap FIRST so Telegram's button spinner clears immediately. If we

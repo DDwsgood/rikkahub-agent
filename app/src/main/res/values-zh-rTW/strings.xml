@@ -1213,7 +1213,7 @@
   <string name="setting_page_telegram">Telegram 機器人</string>
   <string name="setting_page_telegram_boot_note">啟動後，機器人也會在裝置開機時自動啟動。</string>
   <string name="setting_page_telegram_default_chat">預設聊天</string>
-  <string name="setting_page_telegram_default_chat_desc">當大型語言模型省略 chat_id 時（例如排程任務提醒），外發訊息的去向。使用你的 Telegram 數字使用者 ID。</string>
+  <string name="setting_page_telegram_default_chat_desc">當大型語言模型省略 chat_id 時（例如排程任務提醒），外發訊息的去向。填寫你的 Telegram 數字使用者 ID，或你控制的群組/聊天 ID。通知轉發僅在該聊天也在「允許的使用者 / 聊天 ID」中時才會傳送。</string>
   <string name="setting_page_telegram_desc">將大型語言模型作為 Telegram 機器人執行 — 從任何裝置遠端與它聊天。</string>
   <string name="setting_page_telegram_no_token_toast">請先設定機器人 Token。</string>
   <string name="setting_page_telegram_start">啟動</string>
@@ -1223,8 +1223,9 @@
   <string name="setting_page_telegram_stop">停止</string>
   <string name="setting_page_telegram_token">機器人 Token</string>
   <string name="setting_page_telegram_token_desc">來自 @BotFather。必須停止機器人才能編輯。</string>
-  <string name="setting_page_telegram_whitelist">允許的聊天 ID</string>
-  <string name="setting_page_telegram_whitelist_desc">以逗號分隔。留空 = 不允許任何人。用 @userinfobot 查詢你的 ID。</string>
+  <string name="setting_page_telegram_whitelist">允許的使用者 / 聊天 ID</string>
+  <string name="setting_page_telegram_whitelist_desc">以逗號分隔的數字 ID。留空 = 不允許任何人。私聊：你的使用者 ID 或該私聊 ID 可放行。群組/超級群組：只有使用者 ID 在白名單中的傳送者才能觸發機器人、切換模型或審批工具——僅加入群組聊天 ID 不會授權群組成員。可用 @userinfobot 查詢你的使用者 ID。</string>
+  <string name="setting_page_telegram_group_warning">群組安全提示：僅將群組聊天 ID 加入白名單不會允許任意群組成員操作機器人。請逐一加入可信成員的使用者 ID。群組中停用「永遠允許」與設定類工具審批，這些授權只能在私聊中授予。</string>
   <string name="setting_page_tool_approvals">工具授權</string>
   <string name="setting_page_tool_approvals_empty">尚未授予任何工具「永遠允許」。機器人在執行任何有副作用的工具前都會詢問。</string>
   <string name="setting_page_tool_approvals_header">以下工具在本裝置上執行時永不詢問。如果你不再信任模型擁有此能力，請撤銷。</string>

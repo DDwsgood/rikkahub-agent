@@ -1190,7 +1190,7 @@
   <string name="setting_page_telegram">Telegram-бот</string>
   <string name="setting_page_telegram_boot_note">После запуска бот также автоматически запускается при загрузке устройства.</string>
   <string name="setting_page_telegram_default_chat">Чат по умолчанию</string>
-  <string name="setting_page_telegram_default_chat_desc">Куда идут исходящие сообщения, когда LLM опускает chat_id (например, оповещения cron-задач). Используйте свой числовой ID пользователя Telegram.</string>
+  <string name="setting_page_telegram_default_chat_desc">Куда идут исходящие сообщения, когда LLM опускает chat_id (например, оповещения cron). Используйте свой числовой ID пользователя Telegram или ID группы/чата, который вы контролируете. Пересылка уведомлений работает только если этот чат также указан в разрешённых ID.</string>
   <string name="setting_page_telegram_desc">Запуск LLM как Telegram-бота — общайтесь с ним удалённо с любого устройства.</string>
   <string name="setting_page_telegram_no_token_toast">Сначала задайте токен бота.</string>
   <string name="setting_page_telegram_start">Запустить</string>
@@ -1200,8 +1200,9 @@
   <string name="setting_page_telegram_stop">Остановить</string>
   <string name="setting_page_telegram_token">Токен бота</string>
   <string name="setting_page_telegram_token_desc">От @BotFather. Для редактирования бот должен быть остановлен.</string>
-  <string name="setting_page_telegram_whitelist">Разрешённые ID чатов</string>
-  <string name="setting_page_telegram_whitelist_desc">Через запятую. Пусто = никто. Узнайте свой ID через @userinfobot.</string>
+  <string name="setting_page_telegram_whitelist">Разрешённые ID пользователей / чатов</string>
+  <string name="setting_page_telegram_whitelist_desc">Числовые ID через запятую. Пусто = никто. В личном чате разрешает ваш ID пользователя или ID этого чата. В группах/супергруппах только отправители, чей ID пользователя есть в списке, могут управлять ботом, менять модель и подтверждать инструменты — один ID группы не даёт прав её участникам. Узнайте свой ID через @userinfobot.</string>
+  <string name="setting_page_telegram_group_warning">Безопасность групп: добавление только ID группы не разрешает её участникам управлять ботом. Добавьте ID каждого доверенного участника. В группах отключены «Всегда разрешать» и подтверждение инструментов настройки — их можно выдать только в личном чате.</string>
   <string name="setting_page_tool_approvals">Разрешения инструментов</string>
   <string name="setting_page_tool_approvals_empty">Пока ни одному инструменту не выдано «Всегда разрешать». Бот будет спрашивать перед запуском любого инструмента с побочными эффектами.</string>
   <string name="setting_page_tool_approvals_header">Инструменты ниже выполняются без запроса на этом устройстве. Отзовите, если больше не доверяете модели эту возможность.</string>

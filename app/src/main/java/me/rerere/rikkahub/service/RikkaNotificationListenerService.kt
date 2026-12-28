@@ -20,6 +20,7 @@ import me.rerere.rikkahub.data.notifications.NotificationEntry
 import me.rerere.rikkahub.data.notifications.NotificationListenerPreferences
 import me.rerere.rikkahub.data.telegram.TelegramBotClient
 import me.rerere.rikkahub.data.telegram.TelegramBotPreferences
+import me.rerere.rikkahub.data.telegram.resolveTelegramNotificationForwardChatId
 import org.koin.android.ext.android.inject
 
 private const val TAG = "RikkaNListener"
@@ -156,8 +157,14 @@ class RikkaNotificationListenerService : NotificationListenerService() {
             val tg = try { telegramPrefs.current() } catch (t: Throwable) {
                 Log.w(TAG, "telegram prefs read failed; skipping forward", t); return
             }
-            val chatId = tg.defaultChatId ?: return
-            if (!tg.enabled) return
+            // Require usable bot (enabled + non-blank token) AND defaultChatId still in the
+            // Telegram whitelist, so revoking a chat stops notification forwarding even if
+            // defaultChatId was left behind.
+            val chatId = resolveTelegramNotificationForwardChatId(
+                tg = tg,
+                packageName = entry.packageName,
+                packageWhitelist = cfg.whitelist,
+            ) ?: return
 
             // Drop forwards for *ongoing* (foreground-service) notifications from packages the
             // agent itself just kicked off — Termux's "X sessions" pill flaps every time we run

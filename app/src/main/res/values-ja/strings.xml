@@ -1190,7 +1190,7 @@ mDNSアドレス: .localホスト名を使用し、IPを知らなくても同じ
   <string name="setting_page_telegram">Telegram ボット</string>
   <string name="setting_page_telegram_boot_note">開始すると、ボットはデバイス起動時にも自動的に起動します。</string>
   <string name="setting_page_telegram_default_chat">デフォルトチャット</string>
-  <string name="setting_page_telegram_default_chat_desc">LLM が chat_id を省略したとき（例：cron ジョブの通知）に送信メッセージが届く先。あなたの Telegram 数値ユーザー ID を使用してください。</string>
+  <string name="setting_page_telegram_default_chat_desc">LLM が chat_id を省略したとき（例：cron 通知）の送信先。Telegram の数値ユーザー ID、または管理下のグループ/チャット ID を指定してください。通知転送は、このチャットが許可 ID にも含まれている場合のみ行われます。</string>
   <string name="setting_page_telegram_desc">LLM を Telegram ボットとして実行 — 任意のデバイスからリモートでチャットできます。</string>
   <string name="setting_page_telegram_no_token_toast">先にボットトークンを設定してください。</string>
   <string name="setting_page_telegram_start">開始</string>
@@ -1200,8 +1200,9 @@ mDNSアドレス: .localホスト名を使用し、IPを知らなくても同じ
   <string name="setting_page_telegram_stop">停止</string>
   <string name="setting_page_telegram_token">ボットトークン</string>
   <string name="setting_page_telegram_token_desc">@BotFather から取得。編集にはボットを停止する必要があります。</string>
-  <string name="setting_page_telegram_whitelist">許可されたチャット ID</string>
-  <string name="setting_page_telegram_whitelist_desc">カンマ区切り。空 = 誰も許可しない。@userinfobot で自分の ID を確認できます。</string>
+  <string name="setting_page_telegram_whitelist">許可するユーザー / チャット ID</string>
+  <string name="setting_page_telegram_whitelist_desc">カンマ区切りの数値 ID。空 = 誰も許可しない。プライベートチャットではユーザー ID またはチャット ID で許可されます。グループ/スーパーグループでは、ユーザー ID が許可リストにある送信者だけがボットの操作・モデル切替・ツール承認を行えます。グループのチャット ID だけを追加してもメンバーは許可されません。@userinfobot で自分の ID を確認できます。</string>
+  <string name="setting_page_telegram_group_warning">グループの注意：グループのチャット ID だけではメンバーは操作できません。信頼できるメンバーのユーザー ID を追加してください。「常に許可」と設定ツールの承認はグループでは無効で、プライベートチャットでのみ付与できます。</string>
   <string name="setting_page_tool_approvals">ツール承認</string>
   <string name="setting_page_tool_approvals_empty">まだ「常に許可」が付与されたツールはありません。ボットは副作用のあるツールを実行する前に確認します。</string>
   <string name="setting_page_tool_approvals_header">以下のツールはこのデバイスで一切確認なしに実行されます。モデルにこの機能を任せることを信頼できなくなった場合は取り消してください。</string>

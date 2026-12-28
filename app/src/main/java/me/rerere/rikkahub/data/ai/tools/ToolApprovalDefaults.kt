@@ -124,7 +124,10 @@ object ToolApprovalDefaults {
         "sdcard_batch_move",
         "sdcard_batch_delete",
 
-        // Telegram outbound — the bot can DM other chats / change its own config
+        // Telegram outbound — the bot can DM other chats / change its own config.
+        // Telegram configuration tools below are also in NO_ALWAYS_ALLOW: a standing Always
+        // Allow / chat-scope grant must never let a model or prompt injection silently change
+        // the bot token, whitelist, default destination, or enabled state.
         "telegram_send_message",
         "telegram_send_photo",
         "telegram_send_document",
@@ -275,6 +278,18 @@ object ToolApprovalDefaults {
         "app_assistant_upsert",
         "app_provider_update",
         "app_assistant_delete",
+        // Telegram bot configuration tools — token/whitelist/default-chat/enable/disable and
+        // command-menu mutations are privilege-escalation surfaces. Per-call human approval
+        // only (Always Allow, chat-scope grants, AUTO_REVIEW and model review are rejected).
+        "telegram_set_token",
+        "telegram_enable",
+        "telegram_disable",
+        "telegram_add_whitelist",
+        "telegram_remove_whitelist",
+        "telegram_set_default_chat",
+        "telegram_set_assistant",
+        "telegram_set_commands",
+        "telegram_delete_commands",
     )
 
     /**

@@ -54,9 +54,10 @@
   <string name="setting_page_telegram_token">رمز البوت</string>
   <string name="setting_page_telegram_token_desc">من @BotFather. يجب إيقاف البوت للتعديل.</string>
   <string name="setting_page_telegram_default_chat">الدردشة الافتراضية</string>
-  <string name="setting_page_telegram_default_chat_desc">وجهة الرسائل الصادرة عندما يُغفل النموذج اللغوي chat_id (مثل تنبيهات مهام cron). استخدم معرّف مستخدم Telegram الرقمي الخاص بك.</string>
-  <string name="setting_page_telegram_whitelist">معرّفات الدردشة المسموح بها</string>
-  <string name="setting_page_telegram_whitelist_desc">مفصولة بفواصل. فارغ = لا أحد. اعرف معرّفك عبر @userinfobot.</string>
+  <string name="setting_page_telegram_default_chat_desc">وجهة الرسائل الصادرة عندما يُغفل النموذج اللغوي chat_id (مثل تنبيهات cron). استخدم معرّف مستخدم Telegram الرقمي الخاص بك، أو معرّف مجموعة/دردشة تتحكم بها. إعادة توجيه الإشعارات تعمل فقط إذا كانت الدردشة مدرجة أيضاً في معرّفات المستخدمين/الدردشات المسموح بها.</string>
+  <string name="setting_page_telegram_whitelist">معرّفات المستخدمين / الدردشات المسموح بها</string>
+  <string name="setting_page_telegram_whitelist_desc">معرّفات رقمية مفصولة بفواصل. فارغ = لا أحد. في الدردشة الخاصة يُسمح بمعرّف المستخدم أو معرّف الدردشة. في المجموعات/المجموعات الفائقة يُسمح فقط للمرسلين الذين تظهر معرّفات مستخدميهم في القائمة بتشغيل البوت أو تغيير النموذج أو الموافقة على الأدوات — إضافة معرّف المجموعة وحده لا تمنح أعضاءها صلاحية. اعرف معرّفك عبر @userinfobot.</string>
+  <string name="setting_page_telegram_group_warning">أمان المجموعات: إضافة معرّف المجموعة وحده لا تسمح لأعضائها بتشغيل البوت. أضف معرّف مستخدم كل عضو موثوق. في المجموعات يُمنع «السماح دائماً» والموافقة على أدوات الإعداد ولا يمكن منحهما إلا في الدردشة الخاصة.</string>
   <string name="setting_page_telegram_status_running">يعمل</string>
   <string name="setting_page_telegram_status_starting">جارٍ البدء…</string>
   <string name="setting_page_telegram_status_stopped">متوقف</string>

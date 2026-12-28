@@ -1062,9 +1062,10 @@
   <string name="setting_page_telegram_token">Bot token</string>
   <string name="setting_page_telegram_token_desc">From @BotFather. The bot must be stopped to edit.</string>
   <string name="setting_page_telegram_default_chat">Default chat</string>
-  <string name="setting_page_telegram_default_chat_desc">Where outbound messages go when the LLM omits chat_id (e.g. cron job alerts). Use your numeric Telegram user id.</string>
-  <string name="setting_page_telegram_whitelist">Allowed chat IDs</string>
-  <string name="setting_page_telegram_whitelist_desc">Comma-separated. Empty = nobody. Find your id with @userinfobot.</string>
+  <string name="setting_page_telegram_default_chat_desc">Where outbound messages go when the LLM omits chat_id (e.g. cron job alerts). Use your numeric Telegram user id, or a group/chat id for a destination you control. Notification forwarding only sends when this chat is also in Allowed user / chat IDs.</string>
+  <string name="setting_page_telegram_whitelist">Allowed user / chat IDs</string>
+  <string name="setting_page_telegram_whitelist_desc">Comma-separated numeric IDs. Empty = nobody. Private chat: your user ID or the private chat ID allows you. Groups/supergroups: only senders whose user ID is listed may trigger the bot, switch models, or approve tools — adding only a group chat ID does NOT authorize its members. Find your user ID with @userinfobot.</string>
+  <string name="setting_page_telegram_group_warning">Group safety: whitelisting a group chat ID alone does not let group members command the bot. Add each trusted member\'s user ID. In groups, Always Allow and configuration-tool approvals are disabled; those grants are only available in private chat.</string>
   <string name="setting_page_telegram_status_running">Running</string>
   <string name="setting_page_telegram_status_starting">Starting…</string>
   <string name="setting_page_telegram_status_stopped">Stopped</string>

@@ -234,9 +234,10 @@ internal fun buildPhotoNote(paths: List<String>): String {
  * per-chat inbox. Cleans:
  * 1. Strip directory separators (use last path component only).
  * 2. Strip leading dots to avoid hidden-file names.
- * 3. Remove ASCII control characters (0x00–0x1F) and null bytes.
+ * 3. Remove ASCII control characters (0x00–0x1F) and DEL (0x7F).
  * 4. Trim whitespace from both ends.
- * 5. Truncate to 200 characters preserving the file extension.
+ * 5. Truncate to 200 chars preserving the file extension when the extension itself fits;
+ *    never produce a negative length or split a UTF-16 surrogate pair.
  * 6. If the result is empty after sanitization, fall back to `tg-<timestamp>-<fileIdSuffix>.<ext>`.
  */
 internal fun sanitizeAttachmentFilename(
@@ -249,20 +250,46 @@ internal fun sanitizeAttachmentFilename(
         var name = raw.replace('\\', '/').substringAfterLast('/')
         // 2. Strip leading dots.
         name = name.trimStart('.')
-        // 3. Remove control characters.
-        name = name.filter { it.code > 0x1F }
+        // 3. Remove control characters (including DEL).
+        name = name.filter { it.code > 0x1F && it.code != 0x7F }
         // 4. Trim whitespace.
         name = name.trim()
-        // 5. Truncate to 200 chars, preserving extension.
-        if (name.length > 200) {
-            val ext = if (name.contains('.')) ".${name.substringAfterLast('.')}" else ""
-            val base = name.substringBeforeLast('.').take(200 - ext.length)
-            name = "$base$ext"
+        // 5. Truncate to 200 chars, preserving extension when there is a reasonable one.
+        val maxLength = 200
+        if (name.length > maxLength) {
+            val lastDot = name.lastIndexOf('.')
+            val canPreserveExt = lastDot > 0 && lastDot < name.length - 1 &&
+                (name.length - lastDot) < maxLength
+            if (canPreserveExt) {
+                val ext = name.substring(lastDot)
+                val baseBudget = maxLength - ext.length
+                val base = truncateFilenamePreservingSurrogates(name.substring(0, lastDot), baseBudget)
+                name = if (base.isNotEmpty()) {
+                    base + ext
+                } else {
+                    // e.g. base starts with an emoji that would not fit in 1 code unit:
+                    // fall back to truncating the whole name rather than returning ".ext".
+                    truncateFilenamePreservingSurrogates(name, maxLength)
+                }
+            } else {
+                // Extension itself is >= 200 chars (or absent): truncate the whole name.
+                name = truncateFilenamePreservingSurrogates(name, maxLength)
+            }
         }
         if (name.isNotEmpty()) return name
     }
     // 6. Fallback.
     return "tg-${System.currentTimeMillis()}-${fileId.takeLast(8)}.$fallbackExt"
+}
+
+private fun truncateFilenamePreservingSurrogates(s: String, maxLength: Int): String {
+    if (maxLength <= 0 || s.isEmpty()) return ""
+    if (s.length <= maxLength) return s
+    var end = maxLength
+    if (end > 0 && s[end - 1].isHighSurrogate() && end < s.length && s[end].isLowSurrogate()) {
+        end -= 1
+    }
+    return s.substring(0, end)
 }
 
 /**

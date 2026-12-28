@@ -146,6 +146,61 @@ class SanitizeAttachmentFilenameTest {
         assertEquals("aaaa", result.substringBeforeLast('.'))
     }
 
+    @Test
+    fun `extensions of 200 201 and 500 chars truncate safely without throwing`() {
+        for (extLen in listOf(200, 201, 500)) {
+            val raw = "a." + "x".repeat(extLen)
+            val result = sanitizeAttachmentFilename(raw, "abc123", "bin")
+            assertTrue("ext=$extLen result length=${result.length}", result.length <= 200)
+            assertTrue("ext=$extLen result must not be empty", result.isNotEmpty())
+            assertFalse("ext=$extLen result must not be hidden", result.startsWith('.'))
+            assertFalse("ext=$extLen result must not end with high surrogate", result.last().isHighSurrogate())
+        }
+    }
+
+    @Test
+    fun `extension of 199 chars still preserves extension with one char base`() {
+        val raw = "ab." + "x".repeat(198)
+        val result = sanitizeAttachmentFilename(raw, "abc123", "bin")
+        assertEquals(200, result.length)
+        assertTrue(result.startsWith("a."))
+        assertEquals("a", result.substringBeforeLast('.'))
+    }
+
+    @Test
+    fun `name with only dots or no base falls back safely`() {
+        val longNoDot = "." + "x".repeat(300)
+        assertEquals("x".repeat(200), sanitizeAttachmentFilename(longNoDot, "abc123", "bin"))
+
+        val onlyDots = sanitizeAttachmentFilename("...", "ABCDEFGH", "txt")
+        assertTrue(onlyDots.startsWith("tg-"))
+        assertTrue(onlyDots.endsWith("-ABCDEFGH.txt"))
+    }
+
+    @Test
+    fun `truncation never splits a surrogate pair at the filename boundary`() {
+        val raw = "a" + "😀".repeat(120)
+        val result = sanitizeAttachmentFilename(raw, "abc123", "bin")
+        assertEquals(199, result.length)
+        assertFalse("must not leave an orphan high surrogate", result.last().isHighSurrogate())
+        assertEquals("a" + "😀".repeat(99), result)
+    }
+
+    @Test
+    fun `emoji base with near-cap extension falls back without leading dot`() {
+        val raw = "😀." + "x".repeat(198)
+        val result = sanitizeAttachmentFilename(raw, "abc123", "bin")
+        assertTrue(result.length <= 200)
+        assertFalse(result.startsWith('.'))
+        assertFalse(result.last().isHighSurrogate())
+    }
+
+    @Test
+    fun `DEL 0x7F is stripped as a control character`() {
+        assertEquals("prepost.txt", sanitizeAttachmentFilename("pre\u007Fpost.txt", "abc123", "txt"))
+        assertTrue(sanitizeAttachmentFilename("a\u007F.\u007Ft", "abc123", "txt").none { it.code == 0x7F })
+    }
+
     // ---- uniqueFile ----
 
     @Test

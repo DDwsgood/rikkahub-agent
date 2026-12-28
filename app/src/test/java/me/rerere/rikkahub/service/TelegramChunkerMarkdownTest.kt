@@ -1,0 +1,128 @@
+package me.rerere.rikkahub.service
+
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertTrue
+import org.junit.Test
+
+/**
+ * P2-12 / P3-01: markdown-aware chunking keeps fenced code blocks independently valid
+ * across chunk boundaries, prefers natural boundaries, and protects surrogate pairs.
+ */
+class TelegramChunkerMarkdownTest {
+
+    private fun fenceLineCount(text: String): Int =
+        text.lines().count { line -> line.trimStart().startsWith("```") || line.trimStart().startsWith("~~~") }
+
+    @Test
+    fun `long fenced code block spans multiple independently valid chunks`() {
+        val codeLines = (1..40).map { line -> "val value$line = \"${"x".repeat(30)}\"" }
+        val input = "```kotlin\n${codeLines.joinToString("\n")}\n```"
+        val chunks = chunkForTelegram(input, 120)
+        assertTrue("expected multiple chunks, got ${chunks.size}", chunks.size >= 3)
+        for (chunk in chunks) {
+            assertTrue("chunk exceeds cap: ${chunk.length}", chunk.length <= 120)
+            assertEquals("chunk must contain balanced fences:\n$chunk", 2, fenceLineCount(chunk))
+            assertTrue("reopened code block must keep language", chunk.lines().any { it == "```kotlin" })
+        }
+        assertTrue(chunks.drop(1).all { it.startsWith("```kotlin\n") })
+        assertTrue(chunks.dropLast(1).all { it.trimEnd().endsWith("```") })
+        for (line in codeLines) {
+            assertTrue("line should be preserved: $line", chunks.any { it.contains(line) })
+        }
+    }
+
+    @Test
+    fun `short fenced code block is not modified`() {
+        val input = "```kotlin\nval x = 1\n```"
+        assertEquals(listOf(input), chunkForTelegram(input, 120))
+    }
+
+    @Test
+    fun `tilde fence is closed and reopened across chunks`() {
+        val input = "~~~python\n" + (1..20).joinToString("\n") { "print(${'$'}x$it)" } + "\n~~~"
+        val chunks = chunkForTelegram(input, 80)
+        assertTrue(chunks.size >= 2)
+        for (chunk in chunks) {
+            assertTrue(chunk.length <= 80)
+            assertEquals(2, fenceLineCount(chunk))
+        }
+        assertTrue(chunks.drop(1).all { it.startsWith("~~~python\n") })
+    }
+
+    @Test
+    fun `long url hard cut stays within cap and preserves content`() {
+        val input = "https://example.com/" + "a".repeat(300)
+        val chunks = chunkForTelegram(input, 100)
+        assertTrue(chunks.size >= 4)
+        assertTrue(chunks.all { it.isNotEmpty() && it.length <= 100 })
+        assertEquals(input, chunks.joinToString(""))
+    }
+
+    @Test
+    fun `long bold line stays within cap and preserves all characters`() {
+        val input = "**" + "x".repeat(250) + "**"
+        val chunks = chunkForTelegram(input, 100)
+        assertTrue(chunks.all { it.length <= 100 })
+        assertEquals(input, chunks.joinToString(""))
+    }
+
+    @Test
+    fun `table rows split at newline boundaries and keep every row`() {
+        val rows = (1..20).map { i -> "| row$i | ${"value$i".padEnd(30, '.')} |" }
+        val input = "| a | b |\n| --- | --- |\n" + rows.joinToString("\n")
+        val chunks = chunkForTelegram(input, 120)
+        assertTrue(chunks.size >= 2)
+        assertTrue(chunks.all { it.length <= 120 })
+        for (row in rows) {
+            assertTrue("row must be preserved: $row", chunks.any { it.contains(row) })
+        }
+    }
+
+    @Test
+    fun `emoji in code block is never split at a boundary`() {
+        val input = "```\n" + ("😀".repeat(1000)) + "\n```"
+        val chunks = chunkForTelegram(input, 100)
+        for (chunk in chunks) {
+            assertTrue(chunk.length <= 100)
+            assertFalse(chunk.endsWith("\uD83D"))
+            assertFalse(chunk.startsWith("\uDE00"))
+            assertEquals(0, chunk.count { it.isHighSurrogate() } - chunk.count { it.isLowSurrogate() })
+        }
+        val codeChars = chunks.flatMap { it.filter { ch -> ch == '😀' } }
+        assertTrue(codeChars.isNotEmpty())
+    }
+
+    @Test
+    fun `truncateForTelegramLiveEdit protects surrogate pair at cut boundary`() {
+        val input = "a".repeat(93) + "😀" + "b".repeat(50)
+        val result = truncateForTelegramLiveEdit(input, 100)
+        assertTrue(result.length <= 100)
+        assertTrue("must not end with an orphan high surrogate: $result", !result.contains("\uD83D\n…"))
+        assertEquals("a".repeat(93) + "\n…", result)
+    }
+
+    @Test
+    fun `truncateForTelegramLiveEdit closes open code fence`() {
+        val input = "```kotlin\nline1\n" + "a".repeat(50) + "\nline2\n" + "b".repeat(200)
+        val result = truncateForTelegramLiveEdit(input, 100)
+        assertTrue(result.length <= 100)
+        assertTrue(result.endsWith("line2\n```\n…"))
+        assertTrue(result.startsWith("```kotlin"))
+    }
+
+    @Test
+    fun `truncateForTelegramLiveEdit ignores inline triple backticks`() {
+        val input = "prefix ```not a fence```\n" + "x".repeat(200)
+        val result = truncateForTelegramLiveEdit(input, 100)
+        assertTrue(result.length <= 100)
+        assertTrue(result.endsWith("\n…"))
+        assertFalse("inline backticks must not trigger a closing fence", result.contains("\n```\n…"))
+    }
+
+    @Test
+    fun `truncateForTelegramLiveEdit returns short input unchanged`() {
+        val input = "short reply"
+        assertEquals(input, truncateForTelegramLiveEdit(input, 100))
+    }
+}

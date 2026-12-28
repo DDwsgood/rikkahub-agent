@@ -11,6 +11,32 @@ class TelegramTextChunkerTest {
         assertEquals(listOf(s), chunkForTelegram(s, 100))
     }
 
+    @Test fun `empty string returns single empty chunk`() {
+        assertEquals(listOf(""), chunkForTelegram("", 100))
+    }
+
+    @Test fun `n equals one on ASCII splits every character without looping`() {
+        assertEquals(listOf("a", "b", "c"), chunkForTelegram("abc", 1))
+    }
+
+    @Test fun `n equals one on surrogate pairs terminates without orphan halves`() {
+        val emoji = "😀"
+        val s = emoji.repeat(3)
+        val parts = chunkForTelegram(s, 1)
+        assertEquals(listOf(emoji, emoji, emoji), parts)
+        for ((i, p) in parts.withIndex()) {
+            assertTrue("chunk $i has orphan high", !p.last().isHighSurrogate())
+            assertTrue("chunk $i has orphan low", !p.first().isLowSurrogate())
+        }
+    }
+
+    @Test fun `non positive n does not throw or loop`() {
+        assertEquals(listOf("abc"), chunkForTelegram("abc", 0))
+        assertEquals(listOf("abc"), chunkForTelegram("abc", -5))
+        assertEquals(listOf(""), chunkForTelegram("", 0))
+        assertEquals(listOf("😀😀"), chunkForTelegram("😀😀", 0))
+    }
+
     @Test fun `cuts at paragraph break inside trailing window`() {
         val a = "a".repeat(70) + "\n\n" + "b".repeat(70)
         val parts = chunkForTelegram(a, 100)

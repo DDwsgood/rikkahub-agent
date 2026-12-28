@@ -32,38 +32,56 @@ object TelegramHtmlRenderer {
         GFMFlavourDescriptor(makeHttpsAutoLinks = true, useSafeLinks = true)
     }
     private val parser by lazy { MarkdownParser(flavour) }
+    private val MULTI_NEWLINE_REGEX = Regex("\n{3,}")
+    private val ALLOWED_LINK_SCHEMES = setOf("http", "https", "tg", "mailto")
 
-    /** Render markdown to Telegram-flavoured HTML. */
+    /** Render markdown to Telegram-flavoured HTML. Never throws; degrades to escaped text. */
     fun render(markdown: String): String {
         if (markdown.isBlank()) return ""
-        val html = runCatching {
+        return runCatching {
             val tree = parser.buildMarkdownTreeFromString(markdown)
-            HtmlGenerator(markdown, tree, flavour).generateHtml()
+            val generated = HtmlGenerator(markdown, tree, flavour).generateHtml()
+            // jsoup wraps fragment input in <html><body>…</body></html>; strip back to body.
+            val body = Jsoup.parseBodyFragment(generated).body()
+            val out = StringBuilder()
+            for (child in body.childNodes()) {
+                renderNode(child, out)
+            }
+            collapseBlankLinesOutsidePre(out.toString()).trim()
         }.getOrElse {
-            // If the parser blows up, degrade to escaped plain text.
-            return escape(markdown)
+            // If parsing/rendering blows up, degrade to escaped plain text.
+            escape(markdown)
         }
-        // jsoup wraps fragment input in <html><body>…</body></html>; strip back to body.
-        val body = Jsoup.parseBodyFragment(html).body()
-        val out = StringBuilder()
-        for (child in body.childNodes()) {
-            renderNode(child, out)
-        }
-        return out.toString()
-            // Collapse runs of >2 blank lines so heavy markdown doesn't visually shred
-            // the Telegram bubble.
-            .replace(Regex("\n{3,}"), "\n\n")
-            .trim()
     }
 
     /**
-     * Best-effort fallback: strip every HTML tag and return only the text content. Used
-     * by callers that catch a Telegram parse-mode error and want to retry the same
-     * message as plain text without the user seeing an empty bubble.
+     * Best-effort fallback: strip every HTML tag and return readable text while PRESERVING
+     * line breaks (DOM traversal keeps text nodes, maps <br> to newline and separates block
+     * elements). Used by callers that retry the message as plain text after a Telegram HTML
+     * parse error, so the fallback must not collapse the whole reply into one line.
      */
     fun stripHtml(html: String): String {
         if (html.isBlank()) return html
-        return runCatching { Jsoup.parse(html).text() }.getOrElse { html }
+        return runCatching {
+            val body = Jsoup.parseBodyFragment(html).body()
+            val out = StringBuilder()
+            appendStrippedNode(body, out)
+            out.toString()
+                .replace("\r\n", "\n")
+                .replace('\r', '\n')
+                .trim('\n')
+        }.getOrElse { html }
+    }
+
+    /** Telegram accepts only a small set of link schemes; anything else degrades to text. */
+    internal fun isAllowedHref(raw: String): Boolean {
+        val href = raw.trim()
+        if (href.isEmpty()) return false
+        if (href.any { it.code < 0x20 || it.code == 0x7F }) return false
+        val colon = href.indexOf(':')
+        if (colon <= 0) return false
+        val scheme = href.substring(0, colon).lowercase()
+        return scheme in ALLOWED_LINK_SCHEMES
     }
 
     private fun renderNode(node: Node, out: StringBuilder) {
@@ -81,14 +99,15 @@ object TelegramHtmlRenderer {
             "i", "em" -> wrap(el, out, "i")
             "u", "ins" -> wrap(el, out, "u")
             "s", "del", "strike" -> wrap(el, out, "s")
+            "tg-spoiler" -> wrap(el, out, "tg-spoiler")
             "code" -> {
                 // Inline <code>: just escape, no nested tags. Also handle the
                 // "this <code> is inside a <pre>" case so we don't double-wrap.
                 val parent = el.parent()?.tagName()?.lowercase()
                 if (parent == "pre") {
-                    out.append(escape(el.text()))
+                    out.append(escape(el.wholeText()))
                 } else {
-                    out.append("<code>").append(escape(el.text())).append("</code>")
+                    out.append("<code>").append(escape(el.wholeText())).append("</code>")
                 }
             }
             "pre" -> {
@@ -111,9 +130,9 @@ object TelegramHtmlRenderer {
                 ensureBlankLine(out)
             }
             "a" -> {
-                val href = el.attr("href")
-                if (href.isNullOrBlank()) {
-                    // Anchor without href is meaningless; just emit children inline.
+                val href = el.attr("href").trim()
+                if (href.isEmpty() || !isAllowedHref(href)) {
+                    // Missing/unsafe scheme: keep the visible text, drop the link wrapper.
                     for (c in el.childNodes()) renderNode(c, out)
                 } else {
                     out.append("<a href=\"").append(escapeAttr(href)).append("\">")
@@ -209,6 +228,88 @@ object TelegramHtmlRenderer {
         if (out.isEmpty()) return
         if (out.endsWith("\n\n")) return
         if (out.endsWith('\n')) out.append('\n') else out.append("\n\n")
+    }
+
+    /**
+     * Collapse runs of >2 newlines only in segments outside <pre>…</pre>. A global regex over
+     * the final HTML would also destroy intentional blank lines inside code blocks.
+     */
+    private fun collapseBlankLinesOutsidePre(html: String): String {
+        if (html.length < 3 || !html.contains("\n\n\n")) return html
+        val out = StringBuilder(html.length)
+        var index = 0
+        while (index < html.length) {
+            val preStart = html.indexOf("<pre", index, ignoreCase = true)
+            if (preStart < 0) {
+                out.append(collapseNewlines(html.substring(index)))
+                break
+            }
+            out.append(collapseNewlines(html.substring(index, preStart)))
+            val openEnd = html.indexOf('>', preStart)
+            if (openEnd < 0) {
+                out.append(html.substring(preStart))
+                break
+            }
+            val closeStart = html.indexOf("</pre>", openEnd, ignoreCase = true)
+            val preEnd = if (closeStart < 0) html.length else closeStart + "</pre>".length
+            out.append(html.substring(preStart, preEnd))
+            index = preEnd
+        }
+        return out.toString()
+    }
+
+    private fun collapseNewlines(segment: String): String =
+        if (segment.contains("\n\n\n")) MULTI_NEWLINE_REGEX.replace(segment, "\n\n") else segment
+
+    private val STRIPPED_BLOCK_TAGS = setOf(
+        "p", "div", "li", "tr", "h1", "h2", "h3", "h4", "h5", "h6",
+        "blockquote", "pre", "ul", "ol", "table", "section", "article", "header", "footer",
+    )
+
+    private fun appendStrippedNode(node: Node, out: StringBuilder) {
+        when (node) {
+            is TextNode -> out.append(node.wholeText)
+            is Element -> appendStrippedElement(node, out)
+            else -> for (c in node.childNodes()) appendStrippedNode(c, out)
+        }
+    }
+
+    private fun appendStrippedElement(el: Element, out: StringBuilder) {
+        when (val tag = el.tagName().lowercase()) {
+            "br" -> out.append('\n')
+            "hr" -> {
+                ensureStrippedNewline(out)
+                out.append("───")
+                ensureStrippedNewline(out)
+            }
+            "img" -> {
+                val alt = el.attr("alt").ifBlank { el.attr("title") }.ifBlank { "image" }
+                out.append("[image: ").append(alt).append("]")
+            }
+            "tr" -> {
+                ensureStrippedNewline(out)
+                val cells = el.children().filter {
+                    val t = it.tagName().lowercase()
+                    t == "td" || t == "th"
+                }
+                cells.forEachIndexed { idx, cell ->
+                    if (idx > 0) out.append(" | ")
+                    for (c in cell.childNodes()) appendStrippedNode(c, out)
+                }
+                ensureStrippedNewline(out)
+            }
+            in STRIPPED_BLOCK_TAGS -> {
+                val isPre = tag == "pre"
+                if (!isPre) ensureStrippedNewline(out)
+                for (c in el.childNodes()) appendStrippedNode(c, out)
+                ensureStrippedNewline(out)
+            }
+            else -> for (c in el.childNodes()) appendStrippedNode(c, out)
+        }
+    }
+
+    private fun ensureStrippedNewline(out: StringBuilder) {
+        if (out.isNotEmpty() && !out.endsWith('\n')) out.append('\n')
     }
 
     /** HTML-escape text content for Telegram (only the three chars that matter). */

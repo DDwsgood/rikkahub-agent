@@ -61,7 +61,7 @@ class ProotShellRunner(
      * Restricted scratch/isolated launches (no `/workspace` mount or skip shared rootfs patch)
      * hide host `/proc`, `/sys`, and `/dev` completely and require task-private shadow mounts
      * supplied by the caller. PRoot is not a chroot, so exposing host procfs would allow
-     * `/proc/self/root`, `/proc/self/cwd`, `/proc/*/fd`, and `/dev/fd` magic links to reach the
+     * `/proc/self/root`, `/proc/self/cwd`, `/proc/<pid>/fd`, and `/dev/fd` magic links to reach the
      * host filesystem and bypass every deny/private bind.
      */
     private fun isRestricted(context: WorkspaceShellContext): Boolean =

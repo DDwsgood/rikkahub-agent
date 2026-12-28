@@ -41,6 +41,9 @@ class ProotTempMountTest {
         context: WorkspaceShellContext,
         extraMounts: List<WorkspaceBindMount> = emptyList(),
     ): WorkspaceShellContext {
+        if (context.guestTempDirOverride == null) {
+            File(context.tempDir, WorkspaceTempDirs.GUEST_DIR).mkdirs()
+        }
         val procDir = tempFolder.newFolder("shadow-proc-${System.nanoTime()}")
         val sysDir = tempFolder.newFolder("shadow-sys-${System.nanoTime()}")
         val devDir = tempFolder.newFolder("shadow-dev-${System.nanoTime()}")

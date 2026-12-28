@@ -17,7 +17,6 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.runInterruptible
 import kotlinx.coroutines.sync.Mutex
-import kotlinx.coroutines.sync.withLock
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.buildJsonArray
 import kotlinx.serialization.json.buildJsonObject
@@ -34,7 +33,6 @@ import me.rerere.rikkahub.data.preferences.TermuxRuntime
 import me.rerere.rikkahub.data.repository.WorkspaceRepository
 import me.rerere.workspace.WorkspaceBindMount
 import me.rerere.workspace.WorkspaceSafeFiles
-import me.rerere.workspace.WorkspaceTempDirs
 
 internal const val SCRATCH_SHELL = "workspace_scratch_shell"
 
@@ -117,7 +115,7 @@ internal data class ScratchDirLayout(
                         "Scratch overlay source is not a real directory: $rel"
                     }
                 } else {
-                    val error = result.exceptionOrNull()
+                    val error = result.exceptionOrNull() ?: IllegalStateException("unknown error")
                     if (error !is NoSuchFileException) {
                         throw IllegalArgumentException("Scratch overlay source invalid: $rel", error)
                     }
@@ -214,6 +212,7 @@ internal data class ScratchDirLayout(
                         makeEntriesRemovableNoFollow(child)
                     }
                 }
+                Unit
             }
         } catch (_: Throwable) {
             // Missing/unopenable entries are handled by the subsequent no-follow deletion or fail closed.
@@ -288,8 +287,11 @@ internal data class ScratchDirLayout(
                 require(!attrs.isSymbolicLink && attrs.isRegularFile) {
                     "Scratch /dev placeholder is invalid: $name"
                 }
-            } else if (result.exceptionOrNull() !is NoSuchFileException) {
-                throw IllegalArgumentException("Scratch /dev placeholder invalid: $name", result.exceptionOrNull())
+            } else {
+                val error = result.exceptionOrNull() ?: IllegalStateException("unknown error")
+                if (error !is NoSuchFileException) {
+                    throw IllegalArgumentException("Scratch /dev placeholder invalid: $name", error)
+                }
             }
         }
     }
@@ -749,9 +751,12 @@ internal class TaskScratchShell(
                 ?: configuredDefaultMs
             closeGate.beginOperation()
             try {
-                commandMutex.withLock {
+                commandMutex.lock()
+                try {
                     check(authorized()) { "Temporary shell authorization changed" }
                     executeCommandLocked(command, timeoutMillis)
+                } finally {
+                    commandMutex.unlock()
                 }
             } finally {
                 if (closeGate.endOperation()) cleanupResources()

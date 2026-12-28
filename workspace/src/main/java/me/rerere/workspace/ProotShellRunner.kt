@@ -4,6 +4,10 @@ import android.util.Log
 import java.io.File
 import java.nio.file.Files
 import java.nio.file.LinkOption
+import java.nio.file.attribute.BasicFileAttributes
+
+/** Thrown when a restricted shell cannot prove its safety invariants and must not start. */
+class WorkspaceShellSecurityException(message: String) : IllegalStateException(message)
 
 data class WorkspaceBindMount(
     val source: File,
@@ -21,6 +25,14 @@ data class WorkspaceBindMount(
      * malicious/symlinked rootfs entry cannot redirect a private `/etc`/`/opt`/deny mount.
      */
     val noDerefGuestTarget: Boolean = false,
+    /**
+     * When true, a missing, symlink, or wrong-type source aborts launch instead of logging and
+     * skipping the bind (which would silently fall back to the shared workspace rootfs).
+     * Defaults to false to preserve optional workspace mounts (`/skills`, `/upload`, ...).
+     */
+    val required: Boolean = false,
+    /** Required mounts default to directory sources; safe device file binds set this to false. */
+    val sourceMustBeDirectory: Boolean = true,
 ) {
     init {
         require(target.startsWith("/")) { "Bind mount target must be absolute: $target" }
@@ -45,6 +57,16 @@ class ProotShellRunner(
     private fun effectiveMountWorkspace(context: WorkspaceShellContext): Boolean =
         mountWorkspace && context.mountWorkspace
 
+    /**
+     * Restricted scratch/isolated launches (no `/workspace` mount or skip shared rootfs patch)
+     * hide host `/proc`, `/sys`, and `/dev` completely and require task-private shadow mounts
+     * supplied by the caller. PRoot is not a chroot, so exposing host procfs would allow
+     * `/proc/self/root`, `/proc/self/cwd`, `/proc/*/fd`, and `/dev/fd` magic links to reach the
+     * host filesystem and bypass every deny/private bind.
+     */
+    private fun isRestricted(context: WorkspaceShellContext): Boolean =
+        !effectiveMountWorkspace(context) || context.skipRootfsPatch
+
     private fun guestBaseDir(context: WorkspaceShellContext): String =
         if (effectiveMountWorkspace(context)) WORKSPACE_DIR else WorkspaceTempDirs.GUEST_MOUNT_PATH
 
@@ -52,11 +74,87 @@ class ProotShellRunner(
         context.guestTempDirOverride ?: WorkspaceTempDirs.guestTempDir(context.workspaceDir())
 
     private fun ensureGuestTempDir(context: WorkspaceShellContext) {
-        val override = context.guestTempDirOverride
-        if (override != null) {
-            WorkspaceTempDirs.ensureGuestTempSubdirs(override)
-        } else {
-            WorkspaceTempDirs.ensureGuestTempDir(context.workspaceDir())
+        try {
+            val override = context.guestTempDirOverride
+            if (override != null) {
+                WorkspaceTempDirs.ensureGuestTempSubdirs(override)
+            } else {
+                WorkspaceTempDirs.ensureGuestTempDir(context.workspaceDir())
+            }
+        } catch (e: Throwable) {
+            if (isRestricted(context)) {
+                throw WorkspaceShellSecurityException(
+                    "Restricted shell refused: guest temp directory is invalid or tampered",
+                )
+            }
+            throw e
+        }
+    }
+
+    private fun validateRequiredBindSource(mount: WorkspaceBindMount) {
+        val sourcePath = mount.source.toPath()
+        val attrs = try {
+            Files.readAttributes(
+                sourcePath,
+                BasicFileAttributes::class.java,
+                LinkOption.NOFOLLOW_LINKS,
+            )
+        } catch (e: Throwable) {
+            throw WorkspaceShellSecurityException(
+                "Restricted shell refused: bind source missing or unreadable for ${mount.target}",
+            )
+        }
+        if (attrs.isSymbolicLink) {
+            throw WorkspaceShellSecurityException(
+                "Restricted shell refused: bind source is a symlink for ${mount.target}",
+            )
+        }
+        if (mount.sourceMustBeDirectory && !attrs.isDirectory) {
+            throw WorkspaceShellSecurityException(
+                "Restricted shell refused: bind source is not a directory for ${mount.target}",
+            )
+        }
+        if (!mount.sourceMustBeDirectory && attrs.isDirectory) {
+            throw WorkspaceShellSecurityException(
+                "Restricted shell refused: file/device bind source is a directory for ${mount.target}",
+            )
+        }
+    }
+
+    private fun validateRestrictedBindPolicy(mount: WorkspaceBindMount) {
+        val source = mount.source.toPath().toAbsolutePath().normalize().toString()
+        val target = mount.target.trimEnd('/')
+        if (source == "/proc" || source.startsWith("/proc/") ||
+            source == "/sys" || source.startsWith("/sys/")
+        ) {
+            throw WorkspaceShellSecurityException(
+                "Restricted shell refused: host kernel filesystem source is forbidden for $target",
+            )
+        }
+        if (source == "/dev" || source.startsWith("/dev/")) {
+            if (source !in SAFE_RESTRICTED_DEVICE_SOURCES) {
+                throw WorkspaceShellSecurityException(
+                    "Restricted shell refused: host /dev source is not an allowed safe device for $target",
+                )
+            }
+        }
+        val forbiddenTargets = setOf(
+            "/dev/fd",
+            "/dev/stdin",
+            "/dev/stdout",
+            "/dev/stderr",
+            "/dev/core",
+            "/dev/ptmx",
+            "/dev/pts",
+        )
+        if (target in forbiddenTargets ||
+            target.startsWith("/dev/pts/") ||
+            target.startsWith("/proc/") ||
+            target.startsWith("/sys/")
+        ) {
+            throw WorkspaceShellSecurityException(
+                "Restricted shell refused: forbidden bind target $target",
+            )
         }
     }
 
@@ -86,11 +184,18 @@ class ProotShellRunner(
             )
         }
 
-        ensureGuestTempDir(context)
-        if (!context.skipRootfsPatch) patcher.patch(context.linuxDir, rootfsPatchOptionsProvider())
-        val process = newProcessBuilder(context, proot, loader).start()
-
-        return process.readResult(context.timeoutMillis, context.stdin)
+        try {
+            ensureGuestTempDir(context)
+            if (!context.skipRootfsPatch) patcher.patch(context.linuxDir, rootfsPatchOptionsProvider())
+            val process = newProcessBuilder(context, proot, loader).start()
+            return process.readResult(context.timeoutMillis, context.stdin)
+        } catch (e: WorkspaceShellSecurityException) {
+            return WorkspaceCommandResult(
+                exitCode = 126,
+                stdout = "",
+                stderr = e.message ?: "Restricted shell refused to start",
+            )
+        }
     }
 
     override fun start(context: WorkspaceShellContext): Process {
@@ -238,7 +343,30 @@ class ProotShellRunner(
         context: WorkspaceShellContext,
         proot: File,
     ): MutableList<String> {
-        val guestTempTarget = if (context.noDerefGuestTempBind) {
+        val restricted = isRestricted(context)
+        val guestTempDir = resolvedGuestTempDir(context)
+        if (restricted) {
+            // The host working directory of the proot tracee is a task-private directory, never
+            // the app files dir; combined with hidden /proc this prevents /proc/self/cwd escapes.
+            val tempAttrs = try {
+                Files.readAttributes(
+                    guestTempDir.toPath(),
+                    BasicFileAttributes::class.java,
+                    LinkOption.NOFOLLOW_LINKS,
+                )
+            } catch (e: Throwable) {
+                throw WorkspaceShellSecurityException(
+                    "Restricted shell refused: guest temp directory missing or unreadable",
+                )
+            }
+            if (tempAttrs.isSymbolicLink || !tempAttrs.isDirectory) {
+                throw WorkspaceShellSecurityException(
+                    "Restricted shell refused: guest temp directory is not a real directory",
+                )
+            }
+        }
+        val noDerefGuestTemp = context.noDerefGuestTempBind || restricted
+        val guestTempTarget = if (noDerefGuestTemp) {
             "${WorkspaceTempDirs.GUEST_MOUNT_PATH}!"
         } else {
             WorkspaceTempDirs.GUEST_MOUNT_PATH
@@ -255,7 +383,7 @@ class ProotShellRunner(
             context.prootCwd(),
             // 客机 /tmp -> <workspace>/tmp/guest 或独立隔离临时目录 (与 proot 自身的 PROOT_TMP_DIR 隔离)
             "-b",
-            "${resolvedGuestTempDir(context).absolutePath}:$guestTempTarget",
+            "${guestTempDir.absolutePath}:$guestTempTarget",
         )
         if (effectiveMountWorkspace(context)) {
             command += "-b"
@@ -267,23 +395,40 @@ class ProotShellRunner(
 
         context.bindMounts.forEach { mount ->
             val target = mount.target.trimEnd('/')
+            if (restricted) {
+                validateRestrictedBindPolicy(mount)
+            }
+            if (mount.required || restricted) {
+                validateRequiredBindSource(mount)
+            }
             if (target in explicitTargets) return@forEach
-            if (mount.source.exists()) {
-                val guestTarget = if (mount.noDerefGuestTarget) "$target!" else target
+            if (mount.required || restricted || mount.source.exists()) {
+                val guestTarget = if (mount.noDerefGuestTarget || restricted) "$target!" else target
                 command += "-b"
                 command += "${mount.source.absolutePath}:$guestTarget"
                 explicitTargets += target
             } else {
-                // source 缺失时静默跳过会让进程内挂载点变成 rootfs 里的空目录,
-                // 难以排查, 至少留一条日志说明跳过了哪个挂载
+                // Optional workspace bind source missing: keep legacy skip behavior with a log.
                 Log.w(TAG, "Bind mount source missing, skipped: ${mount.source.absolutePath} -> ${mount.target}")
             }
         }
 
-        WorkspaceManager.KERNEL_FS_MOUNTS.forEach { path ->
-            if (path !in explicitTargets && File(path).exists()) {
-                command += "-b"
-                command += path
+        if (restricted) {
+            val missingShadows = RESTRICTED_REQUIRED_SHADOW_TARGETS.filterNot { it in explicitTargets }
+            if (missingShadows.isNotEmpty()) {
+                throw WorkspaceShellSecurityException(
+                    "Restricted shell refused: missing task-private shadow mounts for " +
+                        missingShadows.joinToString(","),
+                )
+            }
+            // Never bind host /dev, /proc, or /sys in restricted mode.
+        } else {
+            WorkspaceManager.KERNEL_FS_MOUNTS.forEach { path ->
+                if (path !in explicitTargets && File(path).exists()) {
+                    command += "-b"
+                    // Never dereference a rootfs symlink planted at /dev, /proc, or /sys.
+                    command += "$path:$path!"
+                }
             }
         }
         return command
@@ -336,6 +481,15 @@ class ProotShellRunner(
         private const val PROOT_EXEC = "libproot_exec.so"
         private const val PROOT_LOADER = "libproot_loader.so"
         private val WORKSPACE_DIR = WorkspaceManager.ROOTFS_WORKSPACE_DIR
+        private val RESTRICTED_REQUIRED_SHADOW_TARGETS = listOf("/proc", "/sys", "/dev")
+        private val SAFE_RESTRICTED_DEVICE_SOURCES = setOf(
+            "/dev/null",
+            "/dev/zero",
+            "/dev/full",
+            "/dev/random",
+            "/dev/urandom",
+            "/dev/tty",
+        )
 
         /** `env -i` 之后声明的客机临时目录变量, 让 TMPDIR/TEMP/TMP 与 XDG 缓存都落在客机 /tmp。 */
         private val GUEST_TMP_ENV = listOf(

@@ -37,6 +37,35 @@ class ProotTempMountTest {
 
     private fun proot() = File(tempFolder.root, "native-lib/libproot_exec.so")
 
+    private fun restrictedContext(
+        context: WorkspaceShellContext,
+        extraMounts: List<WorkspaceBindMount> = emptyList(),
+    ): WorkspaceShellContext {
+        val procDir = tempFolder.newFolder("shadow-proc-${System.nanoTime()}")
+        val sysDir = tempFolder.newFolder("shadow-sys-${System.nanoTime()}")
+        val devDir = tempFolder.newFolder("shadow-dev-${System.nanoTime()}")
+        val deviceMounts = listOf("null", "zero", "random", "urandom").map { name ->
+            WorkspaceBindMount(
+                source = tempFolder.newFile("shadow-dev-$name-${System.nanoTime()}"),
+                target = "/dev/$name",
+                noDerefGuestTarget = true,
+                required = true,
+                sourceMustBeDirectory = false,
+            )
+        }
+        return context.copy(
+            mountWorkspace = false,
+            bindMounts = listOf(
+                WorkspaceBindMount(procDir, "/proc", noDerefGuestTarget = true, required = true),
+                WorkspaceBindMount(sysDir, "/sys", noDerefGuestTarget = true, required = true),
+                WorkspaceBindMount(devDir, "/dev", noDerefGuestTarget = true, required = true),
+            ) + deviceMounts + extraMounts,
+        )
+    }
+
+    private fun bindSpecs(command: List<String>): List<String> =
+        command.windowed(2).filter { it[0] == "-b" }.map { it[1] }
+
     @Test
     fun `shell command binds guest tmp and exports temp env after env -i`() {
         val context = newContext()
@@ -96,16 +125,37 @@ class ProotTempMountTest {
         val default = runner().buildCommand(context, proot())
         assertEquals("-b", default[default.indexOf(workspaceBind) - 1])
         assertEquals("/workspace", default[default.indexOf("-w") + 1])
+        // Normal workspace shells bind host kernel dirs with no-deref targets so a rootfs
+        // symlink at /dev, /proc, or /sys cannot redirect them.
+        val defaultSpecs = bindSpecs(default)
+        for (kernelPath in WorkspaceManager.KERNEL_FS_MOUNTS) {
+            if (File(kernelPath).exists()) {
+                assertTrue("expected noDeref kernel bind for $kernelPath in $defaultSpecs",
+                    defaultSpecs.contains("$kernelPath:$kernelPath!"))
+            }
+        }
 
+        val scratchContext = restrictedContext(context)
         val scratch = ProotShellRunner(
             nativeLibraryDir = File(tempFolder.root, "native-lib"),
             mountWorkspace = false,
-        ).buildCommand(context, proot())
+        ).buildCommand(scratchContext, proot())
         val guestTmp = File(context.tempDir, WorkspaceTempDirs.GUEST_DIR).absolutePath
-        assertEquals("-b", scratch[scratch.indexOf("$guestTmp:/tmp") - 1])
+        assertEquals("-b", scratch[scratch.indexOf("$guestTmp:/tmp!") - 1])
         assertEquals("/tmp", scratch[scratch.indexOf("-w") + 1])
         assertEquals("/tmp", scratch[scratch.size - 2])
         assertTrue(scratch.none { it.contains("/workspace") || it.contains(context.filesDir.absolutePath) })
+        val scratchSpecs = bindSpecs(scratch)
+        assertTrue("restricted shell must not bind host /proc: $scratchSpecs",
+            scratchSpecs.none { it == "/proc" || it.startsWith("/proc:") })
+        assertTrue("restricted shell must not bind host /sys: $scratchSpecs",
+            scratchSpecs.none { it == "/sys" || it.startsWith("/sys:") })
+        assertTrue("restricted shell must not bind host /dev dir: $scratchSpecs",
+            scratchSpecs.none { it == "/dev" || it == "/dev:/dev!" || it.startsWith("/dev:/") })
+        assertTrue("restricted shell must shadow /proc,/sys,/dev with noDeref",
+            scratchSpecs.any { it.endsWith(":/proc!") } &&
+                scratchSpecs.any { it.endsWith(":/sys!") } &&
+                scratchSpecs.any { it.endsWith(":/dev!") })
     }
 
     @Test
@@ -134,10 +184,9 @@ class ProotTempMountTest {
         val denyDir = tempFolder.newFolder("task-deny")
         val varLog = tempFolder.newFolder("task-var-log")
         val homeDir = tempFolder.newFolder("task-home")
-        val restricted = context.copy(
-            mountWorkspace = false,
-            guestTempDirOverride = taskTmp,
-            bindMounts = listOf(
+        val restricted = restrictedContext(
+            context.copy(guestTempDirOverride = taskTmp),
+            extraMounts = listOf(
                 WorkspaceBindMount(source = denyDir, target = "/workspace"),
                 WorkspaceBindMount(source = homeDir, target = "/root"),
                 WorkspaceBindMount(source = varLog, target = "/var/log"),
@@ -145,10 +194,10 @@ class ProotTempMountTest {
         )
         val command = runner().buildCommand(restricted, proot())
 
-        assertTrue(command.contains("${taskTmp.absolutePath}:/tmp"))
-        assertTrue(command.contains("${denyDir.absolutePath}:/workspace"))
-        assertTrue(command.contains("${homeDir.absolutePath}:/root"))
-        assertTrue(command.contains("${varLog.absolutePath}:/var/log"))
+        assertTrue(command.contains("${taskTmp.absolutePath}:/tmp!"))
+        assertTrue(command.contains("${denyDir.absolutePath}:/workspace!"))
+        assertTrue(command.contains("${homeDir.absolutePath}:/root!"))
+        assertTrue(command.contains("${varLog.absolutePath}:/var/log!"))
         assertEquals("/tmp", command[command.indexOf("-w") + 1])
         assertEquals("/tmp", command[command.size - 2])
         assertTrue(command.none { it.contains(context.filesDir.absolutePath) })
@@ -159,11 +208,9 @@ class ProotTempMountTest {
         val context = newContext()
         val taskTmp = tempFolder.newFolder("task-guest-tmp-nd")
         val denyDir = tempFolder.newFolder("task-deny-nd")
-        val restricted = context.copy(
-            mountWorkspace = false,
-            guestTempDirOverride = taskTmp,
-            noDerefGuestTempBind = true,
-            bindMounts = listOf(
+        val restricted = restrictedContext(
+            context.copy(guestTempDirOverride = taskTmp),
+            extraMounts = listOf(
                 WorkspaceBindMount(
                     source = denyDir,
                     target = "/workspace",
@@ -174,5 +221,77 @@ class ProotTempMountTest {
         val command = runner().buildCommand(restricted, proot())
         assertTrue(command.contains("${taskTmp.absolutePath}:/tmp!"))
         assertTrue(command.contains("${denyDir.absolutePath}:/workspace!"))
+        assertTrue(command.contains(":/dev/null!"))
+        assertTrue(command.contains(":/proc!"))
+    }
+
+    @Test
+    fun `restricted launch refuses missing or symlinked required bind sources`() {
+        val context = newContext()
+        val taskTmp = tempFolder.newFolder("task-guest-tmp-sec")
+        val missing = File(tempFolder.root, "missing-required-dir")
+        val missingContext = restrictedContext(
+            context.copy(guestTempDirOverride = taskTmp),
+            extraMounts = listOf(
+                WorkspaceBindMount(source = missing, target = "/etc", noDerefGuestTarget = true, required = true),
+            ),
+        )
+        org.junit.Assert.assertThrows(WorkspaceShellSecurityException::class.java) {
+            runner().buildCommand(missingContext, proot())
+        }
+
+        val outside = tempFolder.newFolder("outside-target")
+        val link = File(tempFolder.root, "symlink-required-dir")
+        java.nio.file.Files.createSymbolicLink(link.toPath(), outside.toPath())
+        val symlinkContext = restrictedContext(
+            context.copy(guestTempDirOverride = taskTmp),
+            extraMounts = listOf(
+                WorkspaceBindMount(source = link, target = "/var", noDerefGuestTarget = true, required = true),
+            ),
+        )
+        org.junit.Assert.assertThrows(WorkspaceShellSecurityException::class.java) {
+            runner().buildCommand(symlinkContext, proot())
+        }
+    }
+
+    @Test
+    fun `restricted launch refuses to start without task-private proc sys dev shadows`() {
+        val context = newContext()
+        val taskTmp = tempFolder.newFolder("task-guest-tmp-no-shadow")
+        val denyDir = tempFolder.newFolder("task-deny-no-shadow")
+        val restricted = context.copy(
+            mountWorkspace = false,
+            guestTempDirOverride = taskTmp,
+            bindMounts = listOf(
+                WorkspaceBindMount(denyDir, "/workspace", noDerefGuestTarget = true, required = true),
+            ),
+        )
+        val error = org.junit.Assert.assertThrows(WorkspaceShellSecurityException::class.java) {
+            runner().buildCommand(restricted, proot())
+        }
+        assertTrue(error.message.orEmpty().contains("/proc"))
+    }
+
+    @Test
+    fun `restricted launch rejects host proc sys and unsafe dev bind sources`() {
+        val context = newContext()
+        val taskTmp = tempFolder.newFolder("task-guest-tmp-host-kernel")
+        for (badSource in listOf("/proc", "/sys", "/dev/fd")) {
+            val restricted = restrictedContext(
+                context.copy(guestTempDirOverride = taskTmp),
+                extraMounts = listOf(
+                    WorkspaceBindMount(
+                        source = File(badSource),
+                        target = "/etc",
+                        noDerefGuestTarget = true,
+                        required = true,
+                        sourceMustBeDirectory = badSource != "/dev/fd",
+                    ),
+                ),
+            )
+            org.junit.Assert.assertThrows(WorkspaceShellSecurityException::class.java) {
+                runner().buildCommand(restricted, proot())
+            }
+        }
     }
 }

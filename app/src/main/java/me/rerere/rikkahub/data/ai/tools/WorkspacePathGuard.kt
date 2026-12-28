@@ -45,6 +45,26 @@ object WorkspacePathGuard {
         return null
     }
 
+    private val RESTRICTED_MAGIC_PATH_REGEX = Regex(
+        """(?i)(?:^|/)(?:proc/(?:self|thread-self|\d+)/(?:root|cwd|fd|exe)(?:/|$)|dev/(?:fd|stdin|stdout|stderr|core)(?:/|$))""",
+    )
+
+    /**
+     * Defense-in-depth check for restricted task shells (not a security boundary by itself;
+     * PRoot hides host `/proc`, `/sys`, and magic `/dev` links). Blocks explicit or relative
+     * references to procfs/devfs magic-link escape paths.
+     */
+    fun checkRestrictedShellCommand(command: String?): String? {
+        checkShellCommand(command)?.let { return it }
+        if (command.isNullOrBlank()) return null
+        for (word in extractUnquotedShellWords(command)) {
+            if (RESTRICTED_MAGIC_PATH_REGEX.containsMatchIn(word)) {
+                return "hardline:restricted_proc_magic_link_access ($word is unavailable in the restricted shell)"
+            }
+        }
+        return null
+    }
+
     /**
      * Checks a single absolute path after normalizing `.` and `..` segments.
      */

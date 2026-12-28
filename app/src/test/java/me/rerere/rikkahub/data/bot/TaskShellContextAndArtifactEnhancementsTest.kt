@@ -70,10 +70,46 @@ class TaskShellContextAndArtifactEnhancementsTest {
             assertEquals(layout.mediaDir, byTarget["/media"]?.source)
             assertEquals(layout.guestTempDir, byTarget["/tmp"]?.source)
             assertEquals(layout.apkDbDir, byTarget["/lib/apk/db"]?.source)
+            // Host /proc, /sys, and /dev are hidden behind task-private shadows; only safe
+            // host device nodes are file-bound into the private /dev dir.
+            assertEquals(layout.procDir, byTarget["/proc"]?.source)
+            assertEquals(layout.sysDir, byTarget["/sys"]?.source)
+            assertEquals(layout.devDir, byTarget["/dev"]?.source)
+            for (device in listOf("null", "zero", "random", "urandom")) {
+                val mount = byTarget["/dev/$device"]
+                assertTrue("expected safe device bind /dev/$device", mount != null)
+                assertEquals(File("/dev", device), mount?.source)
+                assertFalse("device bind must not expect a directory", mount?.sourceMustBeDirectory ?: true)
+                assertTrue("device bind must be required", mount?.required == true)
+            }
+            val forbiddenTargets = setOf(
+                "/dev/fd", "/dev/stdin", "/dev/stdout", "/dev/stderr", "/dev/core", "/dev/ptmx", "/dev/pts",
+            )
+            assertTrue(mounts.none { it.target in forbiddenTargets })
             assertTrue(
                 "all scratch overlay mounts must not dereference guest symlinks",
                 mounts.all { it.noDerefGuestTarget },
             )
+            assertTrue("all scratch overlay mounts must be required", mounts.all { it.required })
+            for (dir in listOf(
+                layout.varTmpDir,
+                layout.varLogDir,
+                layout.varCacheDir,
+                layout.varLibDir,
+                File(layout.varDir, "run"),
+                layout.etcDir,
+                layout.optDir,
+                layout.usrLocalDir,
+                layout.srvDir,
+                layout.mntDir,
+                layout.mediaDir,
+                layout.apkDbDir,
+                layout.procDir,
+                layout.sysDir,
+                layout.devDir,
+            )) {
+                assertTrue("expected task-private dir $dir", dir.isDirectory)
+            }
             for (dir in listOf(
                 layout.varTmpDir,
                 layout.varLogDir,
@@ -88,12 +124,22 @@ class TaskShellContextAndArtifactEnhancementsTest {
                 layout.mediaDir,
                 layout.apkDbDir,
             )) {
-                assertTrue("expected writable task-private dir $dir", dir.isDirectory && Files.isWritable(dir.toPath()))
+                assertTrue("expected writable task-private dir $dir", Files.isWritable(dir.toPath()))
             }
+            for (device in listOf("null", "zero", "full", "random", "urandom", "tty")) {
+                assertTrue("expected /dev/$device placeholder", Files.exists(File(layout.devDir, device).toPath()))
+            }
+            assertTrue(File(layout.devDir, "shm").isDirectory)
             assertTrue(File(layout.runDir, "lock").isDirectory)
 
-            // No workspace rootfs / host data directory ever becomes a bind source.
-            assertTrue(mounts.all { it.source.toPath().startsWith(layout.baseDir.toPath()) })
+            // No workspace rootfs / host data directory ever becomes a bind source; the only
+            // host sources allowed are explicitly safe /dev device nodes.
+            val allowedHostDevices = setOf("null", "zero", "full", "random", "urandom", "tty")
+                .map { File("/dev", it).toPath() }
+            assertTrue(mounts.all { mount ->
+                mount.source.toPath().startsWith(layout.baseDir.toPath()) ||
+                    (mount.target.startsWith("/dev/") && mount.source.toPath() in allowedHostDevices)
+            })
             assertTrue(mounts.none { it.source.toPath().startsWith(linuxDir.toPath()) })
             val sentinel = File(linuxDir, "keep").apply { writeText("unchanged") }
             Files.createSymbolicLink(File(layout.guestTempDir, "external").toPath(), linuxDir.toPath())
@@ -247,6 +293,9 @@ class TaskShellContextAndArtifactEnhancementsTest {
         assertTrue(SCRATCH_SHELL_DESCRIPTION.contains("/sdcard"))
         assertTrue(SCRATCH_SHELL_DESCRIPTION.contains("task-private"))
         assertTrue(SCRATCH_SHELL_DESCRIPTION.contains("do not modify"))
+        assertTrue(SCRATCH_SHELL_DESCRIPTION.contains("/proc"))
+        assertTrue(SCRATCH_SHELL_DESCRIPTION.contains("/sys"))
+        assertTrue(SCRATCH_SHELL_DESCRIPTION.contains("/dev/fd"))
         listOf("bash", "python3", "node", "git", "rg", "fd", "jq", "curl", "ssh", "zip", "uv").forEach { tool ->
             assertTrue("scratch description must mention $tool", SCRATCH_SHELL_DESCRIPTION.contains(tool))
         }

@@ -36,6 +36,7 @@ import me.rerere.workspace.WorkspaceFileEntry
 import me.rerere.workspace.WorkspaceManager
 import me.rerere.workspace.WorkspaceSdcard
 import me.rerere.workspace.WorkspaceSdcardMode
+import me.rerere.workspace.WorkspaceShellSecurityException
 import me.rerere.workspace.WorkspaceShellStatus
 import me.rerere.workspace.WorkspaceStorageArea
 import me.rerere.workspace.WorkspaceTreeResult
@@ -1176,6 +1177,12 @@ class WorkspaceRepository(
                         )
                     }
                 }
+            } catch (e: WorkspaceShellSecurityException) {
+                return WorkspaceCommandResult(
+                    exitCode = 126,
+                    stdout = "",
+                    stderr = e.message ?: "Restricted shell refused to start",
+                )
             } catch (e: IllegalStateException) {
                 val msg = e.message.orEmpty()
                 if (

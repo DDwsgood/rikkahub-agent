@@ -2888,7 +2888,7 @@
   <string name="setting_bot_profile_models_compaction_desc">Manage Main / Fast / Deep model tiers and auto-compaction thresholds</string>
   <string name="setting_cap_pack_workspace_title">Workspace Sandbox</string>
   <string name="setting_cap_pack_workspace_desc">Persistent PRoot Linux workspace (/workspace), file I/O, and the full Python / Node / Shell toolchain (bash, git, rg, fd, jq, curl, ssh, zip, uv, …)</string>
-  <string name="setting_cap_pack_workspace_scratch_hint">Without this pack, task workers may only get a temporary shell with the same full workspace toolchain and task-private /etc, /opt, /usr/local, /var, /tmp, /root, /home dirs (no /workspace or /sdcard data; shared system toolchain dirs /usr, /bin, /lib are reused), and only while the bound workspace is READY.</string>
+  <string name="setting_cap_pack_workspace_scratch_hint">Without this pack, task workers may only get a temporary shell with the same full workspace toolchain and task-private /etc, /opt, /usr/local, /var, /tmp, /root, /home dirs; host /proc and /sys are hidden and only safe /dev devices are exposed (no /dev/fd). No /workspace or /sdcard data; shared system toolchain dirs /usr, /bin, /lib are reused read/write. Alpine apk keys are seeded, but apt/global package installs in task-private dirs are not guaranteed. Available only while the bound workspace is READY.</string>
   <string name="setting_cap_pack_browser_title">Deep Browser Interaction</string>
   <string name="setting_cap_pack_browser_desc">Shared-login WebView clicks, typing, form submission, JS execution, and viewport control (read-only browsing is always on)</string>
   <string name="setting_cap_pack_phone_title">Daily Phone &amp; Local Tools</string>

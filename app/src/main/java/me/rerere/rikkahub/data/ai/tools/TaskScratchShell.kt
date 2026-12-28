@@ -5,6 +5,8 @@ import android.util.Log
 import java.io.File
 import java.io.OutputStream
 import java.nio.file.Files
+import java.nio.file.LinkOption
+import java.nio.file.attribute.BasicFileAttributes
 import java.nio.file.attribute.PosixFilePermissions
 import kotlin.uuid.Uuid
 import kotlinx.coroutines.CancellationException
@@ -33,15 +35,20 @@ internal const val SCRATCH_SHELL = "workspace_scratch_shell"
 internal const val SCRATCH_SHELL_DESCRIPTION =
     "Run a foreground shell command using the bound workspace's full toolchain (bash, python3, node, git, " +
         "rg, fd, jq, curl, ssh, zip, uv, etc.) in a temporary environment starting in /tmp. " +
-        "/workspace, /sdcard, and other user storage are inaccessible. /etc, /opt, /usr/local, /root, /home, " +
-        "/tmp, /var, /run, /srv, /mnt, /media, and /dev/shm are task-private and cleaned up after the turn. " +
-        "The system toolchain directories (/usr, /bin, /sbin, /lib, /lib64) are reused read/write from the bound " +
-        "workspace rootfs so those tools are available; do not modify them. Task-private /var keeps log/cache/tmp/lib " +
-        "writable; Alpine apk db or Debian dpkg status is seeded per task (apt lists stay empty), and package " +
-        "installs into shared system dirs are not isolated — avoid package-manager changes. Store scratch files " +
-        "and outputs under /tmp. Files under /tmp survive across calls in this task turn and CAN be registered as " +
-        "deliverables via task_register_artifact before the turn ends. Request the workspace pack only if files " +
-        "must persist in /workspace."
+        "/workspace, /sdcard, and other user storage are inaccessible; host /proc and /sys are hidden with " +
+        "empty task-private directories and /dev exposes only safe basic devices (/dev/null, /dev/zero, " +
+        "/dev/random, /dev/urandom, plus /dev/full and /dev/tty when available) — /dev/fd, /dev/stdin, " +
+        "/dev/stdout, /dev/stderr, /dev/core, and process-root/cwd links are unavailable. " +
+        "/etc, /opt, /usr/local, /root, /home, /tmp, /var, /run, /srv, /mnt, /media, and /dev/shm are " +
+        "task-private and cleaned up after the turn. The system toolchain directories (/usr, /bin, /sbin, " +
+        "/lib, /lib64) are reused read/write from the bound workspace rootfs so those tools are available; " +
+        "do not modify them. Task-private /var keeps log/cache/tmp/lib writable; Alpine apk public keys/db or " +
+        "Debian dpkg status are seeded per task (apt lists stay empty), but package installs into shared system " +
+        "dirs are not isolated, and apt or global npm/pip/cargo installs into /usr/local, /opt, or /root are " +
+        "task-private/ephemeral and not guaranteed to match workspace tooling — avoid package-manager changes. " +
+        "Store scratch files and outputs under /tmp. Files under /tmp survive across calls in this task turn " +
+        "and CAN be registered as deliverables via task_register_artifact before the turn ends. Request the " +
+        "workspace pack only if files must persist in /workspace."
 
 /** User-storage targets inside the reused workspace rootfs that the scratch shell must never expose. */
 internal val RESTRICTED_DENY_TARGETS = listOf(
@@ -80,6 +87,12 @@ internal data class ScratchDirLayout(
     val usersHomeDir: File,
     val runDir: File,
     val shmDir: File,
+    /** Task-private empty guest `/proc` shadow: hides host procfs magic links completely. */
+    val procDir: File,
+    /** Task-private empty guest `/sys` shadow: hides host sysfs. */
+    val sysDir: File,
+    /** Task-private guest `/dev` shadow: only safe host device nodes are bound over it. */
+    val devDir: File,
     val denyDir: File,
 ) {
     fun ensurePrepared() {
@@ -115,6 +128,16 @@ internal data class ScratchDirLayout(
         runDir.mkdirs()
         File(runDir, "lock").mkdirs()
         shmDir.mkdirs()
+        procDir.mkdirs()
+        sysDir.mkdirs()
+        devDir.mkdirs()
+        File(devDir, "shm").mkdirs()
+        for (name in SCRATCH_SAFE_DEVICE_NAMES) {
+            val placeholder = File(devDir, name)
+            if (!Files.exists(placeholder.toPath(), LinkOption.NOFOLLOW_LINKS)) {
+                runCatching { placeholder.createNewFile() }
+            }
+        }
         if (!denyDir.exists()) {
             denyDir.mkdirs()
         }
@@ -157,6 +180,9 @@ internal data class ScratchDirLayout(
                 usersHomeDir = File(rootDir, "users-home"),
                 runDir = File(rootDir, "run"),
                 shmDir = File(rootDir, "shm"),
+                procDir = File(rootDir, "proc"),
+                sysDir = File(rootDir, "sys"),
+                devDir = File(rootDir, "dev"),
                 denyDir = File(rootDir, "deny"),
             )
         }
@@ -178,12 +204,21 @@ internal data class ScratchDirLayout(
  * System toolchain directories (`/usr`, `/bin`, `/sbin`, `/lib`, `/lib64`) remain shared with the
  * workspace rootfs because PRoot has no native read-only bind; `/usr/local` and `/opt` are hidden.
  */
+internal val SCRATCH_SAFE_DEVICE_NAMES = listOf("null", "zero", "full", "random", "urandom", "tty")
+private val SCRATCH_REQUIRED_HOST_DEVICES = listOf("null", "zero", "random", "urandom")
+private val SCRATCH_OPTIONAL_HOST_DEVICES = listOf("full", "tty")
+
 internal fun buildRestrictedScratchBindMounts(
     layout: ScratchDirLayout,
     linuxDir: File,
 ): List<WorkspaceBindMount> {
     fun privateMount(source: File, target: String): WorkspaceBindMount =
-        WorkspaceBindMount(source = source, target = target, noDerefGuestTarget = true)
+        WorkspaceBindMount(
+            source = source,
+            target = target,
+            noDerefGuestTarget = true,
+            required = true,
+        )
 
     return buildList {
         add(privateMount(layout.denyDir, "/workspace"))
@@ -192,7 +227,40 @@ internal fun buildRestrictedScratchBindMounts(
         add(privateMount(layout.usersHomeDir, "/home"))
         add(privateMount(layout.varDir, "/var"))
         add(privateMount(layout.runDir, "/run"))
+        // Host /proc, /sys, and /dev are never bound in restricted shells. Shadow them with
+        // empty task-private directories and bind only explicitly safe host device nodes.
+        add(privateMount(layout.procDir, "/proc"))
+        add(privateMount(layout.sysDir, "/sys"))
+        add(privateMount(layout.devDir, "/dev"))
         add(privateMount(layout.shmDir, "/dev/shm"))
+        for (name in SCRATCH_REQUIRED_HOST_DEVICES) {
+            add(WorkspaceBindMount(
+                source = File("/dev", name),
+                target = "/dev/$name",
+                noDerefGuestTarget = true,
+                required = true,
+                sourceMustBeDirectory = false,
+            ))
+        }
+        for (name in SCRATCH_OPTIONAL_HOST_DEVICES) {
+            val source = File("/dev", name)
+            val attrs = runCatching {
+                Files.readAttributes(
+                    source.toPath(),
+                    BasicFileAttributes::class.java,
+                    LinkOption.NOFOLLOW_LINKS,
+                )
+            }.getOrNull()
+            if (attrs != null && !attrs.isSymbolicLink && !attrs.isDirectory) {
+                add(WorkspaceBindMount(
+                    source = source,
+                    target = "/dev/$name",
+                    noDerefGuestTarget = true,
+                    required = true,
+                    sourceMustBeDirectory = false,
+                ))
+            }
+        }
         add(privateMount(layout.optDir, "/opt"))
         add(privateMount(layout.usrLocalDir, "/usr/local"))
         add(privateMount(layout.srvDir, "/srv"))
@@ -379,7 +447,7 @@ internal class TaskScratchShell(
         execute = { input ->
             val obj = input.jsonObject
             val command = obj["command"]?.jsonPrimitive?.contentOrNull ?: error("command is required")
-            WorkspacePathGuard.checkShellCommand(command)?.let { error(it) }
+            WorkspacePathGuard.checkRestrictedShellCommand(command)?.let { error(it) }
             check(authorized()) { "Temporary shell unavailable" }
             closeGate.beginOperation()
             try {

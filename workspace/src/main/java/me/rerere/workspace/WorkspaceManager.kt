@@ -753,8 +753,13 @@ class WorkspaceManager(
         shellCompatibilityMode: Boolean = false,
     ): TrackedForegroundCommand = synchronized(backgroundLifecycleLock) {
         require(command.isNotBlank()) { "Command is required" }
-        prootTempDir.mkdirs()
-        guestTempDir.mkdirs()
+        ensureRestrictedTempDir(prootTempDir, "proot temp")
+        ensureRestrictedTempDir(guestTempDir, "guest /tmp")
+        try {
+            WorkspaceTempDirs.ensureGuestTempSubdirs(guestTempDir)
+        } catch (e: Throwable) {
+            throw WorkspaceShellSecurityException("Restricted shell refused: guest /tmp directory is invalid")
+        }
         val process = shellRunner.start(
             WorkspaceShellContext(
                 root = root,
@@ -784,6 +789,22 @@ class WorkspaceManager(
     fun finishTrackedForegroundCommand(tracked: TrackedForegroundCommand) {
         synchronized(backgroundLifecycleLock) {
             foregroundProcesses[tracked.root]?.remove(tracked.process)
+        }
+    }
+
+    private fun ensureRestrictedTempDir(dir: File, label: String) {
+        val path = dir.toPath()
+        if (!Files.exists(path, LinkOption.NOFOLLOW_LINKS)) {
+            if (!dir.mkdirs() && !Files.isDirectory(path, LinkOption.NOFOLLOW_LINKS)) {
+                throw WorkspaceShellSecurityException("Restricted shell refused: cannot create $label directory")
+            }
+        }
+        try {
+            WorkspaceSafeFiles.requireRealDirNoSymlink(dir)
+        } catch (e: Throwable) {
+            throw WorkspaceShellSecurityException(
+                "Restricted shell refused: $label directory is not a real directory",
+            )
         }
     }
 

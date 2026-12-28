@@ -119,7 +119,7 @@ class TelegramInteractiveToolStreamer internal constructor(
         config: ScreenSafetyConfig,
         toolName: String,
     ): ScreenStreamSafetyEvaluation {
-        val svc = RikkaAccessibilityService.instance
+        val svc = me.rerere.rikkahub.data.ai.tools.local.AccessibilityServiceHandle.activeService()
             ?: return ScreenStreamSafetyEvaluation.ServiceUnavailable
         return try {
             when (val verdict = ScreenSafetyGuard.evaluateActiveScreen(svc, toolName, config)) {
@@ -144,7 +144,8 @@ class TelegramInteractiveToolStreamer internal constructor(
 
     private suspend fun captureScreenOrNull(): Bitmap? {
         return runCatching {
-            val svc = RikkaAccessibilityService.instance ?: return null
+            val svc = me.rerere.rikkahub.data.ai.tools.local.AccessibilityServiceHandle.activeService()
+                ?: return null
             val outcome = svc.captureScreenshot(displayId = 0)
             when (outcome) {
                 is RikkaAccessibilityService.ScreenshotOutcome.Success -> outcome.bitmap

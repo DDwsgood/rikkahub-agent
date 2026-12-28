@@ -794,7 +794,7 @@ internal object ScreenSafetyGuard {
         toolName: String,
         config: ScreenSafetyConfig,
         treeProvider: () -> ScreenSafetyTree? = {
-            RikkaAccessibilityService.instance?.let(::AccessibilityScreenSafetyTree)
+            AccessibilityServiceHandle.activeService()?.let(::AccessibilityScreenSafetyTree)
         },
     ): ScreenSafetyVerdict {
         if (!config.enabled) return ScreenSafetyVerdict.Allow

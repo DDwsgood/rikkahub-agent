@@ -19,6 +19,7 @@ import me.rerere.rikkahub.BuildConfig
 import me.rerere.rikkahub.data.ai.tools.local.AccessibilityServiceHandle
 import me.rerere.rikkahub.data.ai.tools.local.NotificationListenerHandle
 import me.rerere.rikkahub.data.ai.tools.local.PermissionHelper
+import me.rerere.rikkahub.data.ai.tools.local.putAccessibilityServiceStatus
 import me.rerere.rikkahub.data.ai.tools.local.ScreenSafetyGuard
 import me.rerere.rikkahub.data.datastore.DEFAULT_ASSISTANT_ID
 import me.rerere.rikkahub.data.datastore.SettingsStore
@@ -120,6 +121,7 @@ internal object DebugStatusCollector {
             allowBuiltIn?.let { put("allowBuiltInServerToolsInManual", it) }
         }
 
+        val accessibilityStatus = AccessibilityServiceHandle.status(context)
         val permissions = buildJsonObject {
             put("postNotifications", hasPermission(context, "android.permission.POST_NOTIFICATIONS"))
             put("camera", hasPermission(context, "android.permission.CAMERA"))
@@ -129,8 +131,7 @@ internal object DebugStatusCollector {
             put("allFilesAccess", PermissionHelper.hasAllFilesAccess(context))
             put("writeSettings", PermissionHelper.hasWriteSettings(context))
             put("overlay", AndroidSettings.canDrawOverlays(context))
-            put("accessibilityEnabled", PermissionHelper.hasAccessibilityService(context))
-            put("accessibilityRunning", AccessibilityServiceHandle.isRunning())
+            putAccessibilityServiceStatus(accessibilityStatus)
             put("notificationListenerEnabled", PermissionHelper.hasNotificationListener(context))
             put("notificationListenerBound", NotificationListenerHandle.isBound())
             put("batteryOptimizationIgnored", PermissionHelper.ignoresBatteryOptimizations(context))

@@ -51,7 +51,18 @@ case "$cmd" in
           exit 0
         fi
         case "$key" in
-          enabled_accessibility_services) printf '%s\n' "${FAKE_SECURE_ACCESSIBILITY:-null}" ;;
+          enabled_accessibility_services)
+            if [[ -n "${FAKE_ACCESSIBILITY_SETTING_FILE:-}" ]]; then
+              if [[ -f "$FAKE_ACCESSIBILITY_SETTING_FILE" ]]; then
+                cat "$FAKE_ACCESSIBILITY_SETTING_FILE"
+                printf '\n'
+              else
+                printf 'null\n'
+              fi
+            else
+              printf '%s\n' "${FAKE_SECURE_ACCESSIBILITY:-null}"
+            fi
+            ;;
           enabled_notification_listeners) printf '%s\n' "${FAKE_SECURE_NOTIFICATION:-null}" ;;
           accessibility_enabled) printf '%s\n' "${FAKE_SECURE_ACCESSIBILITY_ENABLED:-null}" ;;
           *) printf 'null\n' ;;
@@ -101,7 +112,23 @@ case "$cmd" in
           esac
         fi
         ;;
-      "appops set "*|"settings put "*|"settings delete "*|"pm grant "*|"pm revoke "*|"am start "*|"cmd "*|"dumpsys deviceidle whitelist "*)
+      "settings put "*)
+        if [[ "$joined" == "settings put secure enabled_accessibility_services "* ]]; then
+          if [[ -n "${FAKE_ACCESSIBILITY_SETTING_FILE:-}" ]]; then
+            value="${joined#settings put secure enabled_accessibility_services }"
+            printf '%s' "$value" > "$FAKE_ACCESSIBILITY_SETTING_FILE"
+          fi
+          if [[ -n "${FAKE_ACCESSIBILITY_TOGGLE_MARKER:-}" ]]; then
+            : > "$FAKE_ACCESSIBILITY_TOGGLE_MARKER"
+          fi
+        fi
+        ;;
+      "settings delete "*)
+        if [[ "$joined" == "settings delete secure enabled_accessibility_services" && -n "${FAKE_ACCESSIBILITY_SETTING_FILE:-}" ]]; then
+          rm -f "$FAKE_ACCESSIBILITY_SETTING_FILE"
+        fi
+        ;;
+      "appops set "*|"pm grant "*|"pm revoke "*|"am start "*|"cmd "*|"dumpsys deviceidle whitelist "*)
         ;;
       "dumpsys package "*)
         if [[ "${FAKE_FAIL_READ:-}" == "permissions" ]]; then exit 1; fi
@@ -109,6 +136,16 @@ case "$cmd" in
           printf '%s\n' "$FAKE_DUMPSYS_PACKAGE"
         else
           printf 'Package [excp.rikkahub.bot.debug]\n'
+        fi
+        ;;
+      "dumpsys accessibility")
+        if [[ "${FAKE_FAIL_READ:-}" == "accessibility" ]]; then exit 1; fi
+        if [[ -n "${FAKE_ACCESSIBILITY_TOGGLE_MARKER:-}" && -f "$FAKE_ACCESSIBILITY_TOGGLE_MARKER" && -n "${FAKE_DUMPSYS_ACCESSIBILITY_AFTER:-}" ]]; then
+          printf '%s\n' "$FAKE_DUMPSYS_ACCESSIBILITY_AFTER"
+        elif [[ -n "${FAKE_DUMPSYS_ACCESSIBILITY:-}" ]]; then
+          printf '%s\n' "$FAKE_DUMPSYS_ACCESSIBILITY"
+        else
+          printf '%s\n' $'ACCESSIBILITY MANAGER (dumpsys accessibility)\nUser state[\n     Bound services:{Service[label=Rikkahub Bot, feedbackType[FEEDBACK_GENERIC], capabilities=161, eventTypes=[TYPE_WINDOW_STATE_CHANGED, TYPE_WINDOW_CONTENT_CHANGED], notificationTimeout=100, requestA11yBtn=false]\n}\n     Enabled services:{{excp.rikkahub.bot.debug/me.rerere.rikkahub.service.RikkaAccessibilityService}}\n     Binding services:{}\n     Crashed services:{}\n     Client list info:{\n}]'
         fi
         ;;
       "dumpsys deviceidle whitelist"*)
@@ -621,5 +658,102 @@ grep -q -- '-s DRYSERIAL get-state' "$TMP/logs/dry-serial-ok.log" \
   || fail "dry-run did not verify selected serial with adb -s get-state"
 grep -q "connected device serial: DRYSERIAL" "$TMP/logs/dry-serial-ok.out" \
   || fail "dry-run matching serial output missing"
+
+# --- P1-1: accessibility bind/crashed detection and safe reconnect ---
+ACCESS_FIXTURE_BOUND=$'ACCESSIBILITY MANAGER (dumpsys accessibility)\nUser state[\n     Bound services:{Service[label=Rikkahub Bot, feedbackType[FEEDBACK_GENERIC], capabilities=161, eventTypes=[TYPE_WINDOW_STATE_CHANGED, TYPE_WINDOW_CONTENT_CHANGED], notificationTimeout=100, requestA11yBtn=false]\n}\n     Enabled services:{{com.other/Service}, {excp.rikkahub.bot.debug/me.rerere.rikkahub.service.RikkaAccessibilityService}}\n     Binding services:{}\n     Crashed services:{}\n     Client list info:{\n}]'
+ACCESS_FIXTURE_CRASHED=$'ACCESSIBILITY MANAGER (dumpsys accessibility)\nUser state[\n     Bound services:{Service[label=Rikkahub Bot, feedbackType[FEEDBACK_GENERIC], capabilities=161, eventTypes=[TYPE_WINDOW_STATE_CHANGED, TYPE_WINDOW_CONTENT_CHANGED], notificationTimeout=100, requestA11yBtn=false]\n}\n     Enabled services:{{com.other/Service}, {excp.rikkahub.bot.debug/me.rerere.rikkahub.service.RikkaAccessibilityService}}\n     Binding services:{}\n     Crashed services:{{excp.rikkahub.bot.debug/me.rerere.rikkahub.service.RikkaAccessibilityService}}\n     Client list info:{\n}]'
+ACCESS_FIXTURE_UNBOUND=$'ACCESSIBILITY MANAGER (dumpsys accessibility)\nUser state[\n     Bound services:{}\n     Enabled services:{{com.other/Service}, {excp.rikkahub.bot.debug/me.rerere.rikkahub.service.RikkaAccessibilityService}}\n     Binding services:{}\n     Crashed services:{}\n     Client list info:{\n}]'
+if accessibility_service_crashed "$ACCESS_FIXTURE_BOUND"; then
+  fail "bound fixture was misdetected as crashed"
+fi
+accessibility_service_bound "$ACCESS_FIXTURE_BOUND" || fail "bound fixture was not detected as bound"
+accessibility_service_crashed "$ACCESS_FIXTURE_CRASHED" || fail "crashed fixture was not detected as crashed"
+accessibility_service_bound "$ACCESS_FIXTURE_CRASHED" || fail "crashed fixture bound entry was not detected"
+if accessibility_service_bound "$ACCESS_FIXTURE_UNBOUND"; then
+  fail "unbound fixture was misdetected as bound"
+fi
+
+export FAKE_SECURE_ACCESSIBILITY="com.other/Service:${ACCESSIBILITY_COMP}"
+export FAKE_SECURE_ACCESSIBILITY_ENABLED="1"
+NO_GRANTS=0
+DRY_RUN=0
+
+# Bound service: no settings mutation and no warning.
+export FAKE_ADB_LOG="$TMP/logs/access-bound.log"
+export FAKE_ACCESSIBILITY_SETTING_FILE="$TMP/accessibility-setting-bound"
+printf '%s' "com.other/Service:${ACCESSIBILITY_COMP}" > "$FAKE_ACCESSIBILITY_SETTING_FILE"
+export FAKE_DUMPSYS_ACCESSIBILITY="$ACCESS_FIXTURE_BOUND"
+unset FAKE_DUMPSYS_ACCESSIBILITY_AFTER FAKE_ACCESSIBILITY_TOGGLE_MARKER
+ensure_accessibility_service_bound >"$TMP/logs/access-bound.out" 2>&1
+if grep -q 'settings put secure enabled_accessibility_services' "$FAKE_ADB_LOG"; then
+  fail "bound accessibility service triggered a settings write"
+fi
+if grep -q 'Warning: Rikka accessibility service' "$TMP/logs/access-bound.out"; then
+  fail "bound accessibility service emitted a reconnect warning"
+fi
+
+# Crashed service: reconnect by toggling ONLY the Rikka entry, preserving other services.
+export FAKE_ADB_LOG="$TMP/logs/access-crashed.log"
+export FAKE_ACCESSIBILITY_SETTING_FILE="$TMP/accessibility-setting-crashed"
+printf '%s' "com.other/Service:${ACCESSIBILITY_COMP}" > "$FAKE_ACCESSIBILITY_SETTING_FILE"
+export FAKE_DUMPSYS_ACCESSIBILITY="$ACCESS_FIXTURE_CRASHED"
+export FAKE_DUMPSYS_ACCESSIBILITY_AFTER="$ACCESS_FIXTURE_BOUND"
+export FAKE_ACCESSIBILITY_TOGGLE_MARKER="$TMP/accessibility-toggle-crashed"
+rm -f "$FAKE_ACCESSIBILITY_TOGGLE_MARKER"
+ensure_accessibility_service_bound >"$TMP/logs/access-crashed.out" 2>&1
+grep -q 'Warning: Rikka accessibility service is enabled but crashed; reconnecting' "$TMP/logs/access-crashed.out" \
+  || fail "crashed accessibility reconnect warning missing"
+grep -q 'Reconnected Rikka accessibility service (bound and not crashed).' "$TMP/logs/access-crashed.out" \
+  || fail "crashed accessibility reconnect success message missing"
+check_eq "$(cat "$FAKE_ACCESSIBILITY_SETTING_FILE")" "com.other/Service:${ACCESSIBILITY_COMP}" "crashed reconnect preserved other services"
+grep -q 'shell settings put secure enabled_accessibility_services com.other/Service$' "$FAKE_ADB_LOG" \
+  || fail "crashed reconnect did not remove only the Rikka entry first"
+grep -q "shell settings put secure enabled_accessibility_services com.other/Service:${ACCESSIBILITY_COMP}$" "$FAKE_ADB_LOG" \
+  || fail "crashed reconnect did not re-append the Rikka entry"
+grep -q 'shell settings put secure accessibility_enabled 1' "$FAKE_ADB_LOG" \
+  || fail "crashed reconnect did not re-assert accessibility_enabled"
+
+# Unbound (enabled but not in dumpsys Bound services): same safe reconnect path.
+export FAKE_ADB_LOG="$TMP/logs/access-unbound.log"
+export FAKE_ACCESSIBILITY_SETTING_FILE="$TMP/accessibility-setting-unbound"
+printf '%s' "com.other/Service:${ACCESSIBILITY_COMP}" > "$FAKE_ACCESSIBILITY_SETTING_FILE"
+export FAKE_DUMPSYS_ACCESSIBILITY="$ACCESS_FIXTURE_UNBOUND"
+export FAKE_DUMPSYS_ACCESSIBILITY_AFTER="$ACCESS_FIXTURE_BOUND"
+export FAKE_ACCESSIBILITY_TOGGLE_MARKER="$TMP/accessibility-toggle-unbound"
+rm -f "$FAKE_ACCESSIBILITY_TOGGLE_MARKER"
+ensure_accessibility_service_bound >"$TMP/logs/access-unbound.out" 2>&1
+grep -q 'Warning: Rikka accessibility service is enabled but not bound; reconnecting' "$TMP/logs/access-unbound.out" \
+  || fail "unbound accessibility reconnect warning missing"
+grep -q 'Reconnected Rikka accessibility service (bound and not crashed).' "$TMP/logs/access-unbound.out" \
+  || fail "unbound accessibility reconnect success message missing"
+check_eq "$(cat "$FAKE_ACCESSIBILITY_SETTING_FILE")" "com.other/Service:${ACCESSIBILITY_COMP}" "unbound reconnect preserved other services"
+
+# Missing Rikka entry (e.g. Android 16 am force-stop cleared it): re-add only Rikka.
+export FAKE_ADB_LOG="$TMP/logs/access-missing.log"
+export FAKE_ACCESSIBILITY_SETTING_FILE="$TMP/accessibility-setting-missing"
+printf '%s' "com.other/Service" > "$FAKE_ACCESSIBILITY_SETTING_FILE"
+export FAKE_DUMPSYS_ACCESSIBILITY="$ACCESS_FIXTURE_BOUND"
+unset FAKE_DUMPSYS_ACCESSIBILITY_AFTER FAKE_ACCESSIBILITY_TOGGLE_MARKER
+ensure_accessibility_service_bound >"$TMP/logs/access-missing.out" 2>&1
+grep -q 'Warning: Rikka accessibility service is not listed in enabled_accessibility_services; re-adding only the Rikka entry.' "$TMP/logs/access-missing.out" \
+  || fail "missing accessibility entry warning missing"
+check_eq "$(cat "$FAKE_ACCESSIBILITY_SETTING_FILE")" "com.other/Service:${ACCESSIBILITY_COMP}" "missing entry re-added without removing other services"
+
+# --no-grants and --dry-run skip device mutation.
+export FAKE_ADB_LOG="$TMP/logs/access-skip.log"
+NO_GRANTS=1
+ensure_accessibility_service_bound >"$TMP/logs/access-no-grants.out" 2>&1
+grep -q 'Skipping accessibility bind check (--no-grants)' "$TMP/logs/access-no-grants.out" \
+  || fail "--no-grants accessibility check skip message missing"
+NO_GRANTS=0
+DRY_RUN=1
+ensure_accessibility_service_bound >"$TMP/logs/access-dry-run.out" 2>&1
+grep -q '\[dry-run\] adb shell dumpsys accessibility' "$TMP/logs/access-dry-run.out" \
+  || fail "dry-run accessibility check preview missing"
+if [[ -s "$FAKE_ADB_LOG" ]]; then
+  fail "accessibility check invoked adb under --no-grants/--dry-run"
+fi
+DRY_RUN=0
+unset FAKE_ACCESSIBILITY_SETTING_FILE FAKE_DUMPSYS_ACCESSIBILITY FAKE_DUMPSYS_ACCESSIBILITY_AFTER FAKE_ACCESSIBILITY_TOGGLE_MARKER FAKE_SECURE_ACCESSIBILITY FAKE_SECURE_ACCESSIBILITY_ENABLED
 
 echo "setup_device fake-adb selftest OK"

@@ -386,7 +386,7 @@ internal fun SettingAccessibilityContent(
                 item(
                     onClick = {
                         scope.launch {
-                            val live = RikkaAccessibilityService.instance
+                            val live = AccessibilityServiceHandle.activeService()
                             if (live == null) {
                                 toaster.show(
                                     String.format(captureFailFmt, serviceInactiveReason),

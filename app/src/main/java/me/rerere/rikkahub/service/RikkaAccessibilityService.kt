@@ -45,6 +45,19 @@ class RikkaAccessibilityService : AccessibilityService() {
     private val _lastActions = MutableStateFlow<List<ActionLogEntry>>(emptyList())
     val lastActions = _lastActions.asStateFlow()
 
+    /** Lifecycle connection flag maintained by the service callbacks (not instance presence). */
+    @Volatile
+    var isConnected: Boolean = false
+        private set
+
+    /**
+     * Last detected connection/operation degradation (e.g. screenshot internal_error or an
+     * unresponsive interaction probe). Cleared when a probe succeeds or the service reconnects.
+     */
+    @Volatile
+    var connectionFailureHint: String? = null
+        private set
+
     // Uptime of the last window state/content change event. ScreenState.awaitQuiet polls
     // this to detect UI settle after an action.
     @Volatile
@@ -59,12 +72,25 @@ class RikkaAccessibilityService : AccessibilityService() {
     override fun onServiceConnected() {
         super.onServiceConnected()
         instance = this
+        isConnected = true
+        connectionFailureHint = null
         _running.value = true
         Log.i(TAG, "AccessibilityService connected")
     }
 
+    override fun onRebind(intent: android.content.Intent?) {
+        super.onRebind(intent)
+        instance = this
+        isConnected = true
+        connectionFailureHint = null
+        _running.value = true
+        Log.i(TAG, "AccessibilityService rebound")
+    }
+
     override fun onUnbind(intent: android.content.Intent?): Boolean {
-        instance = null
+        isConnected = false
+        connectionFailureHint = null
+        if (instance === this) instance = null
         _running.value = false
         _lastActions.value = emptyList()
         Log.i(TAG, "AccessibilityService unbound")
@@ -72,11 +98,55 @@ class RikkaAccessibilityService : AccessibilityService() {
     }
 
     override fun onDestroy() {
-        instance = null
+        isConnected = false
+        connectionFailureHint = null
+        if (instance === this) instance = null
         _running.value = false
         gestureHandlerThread.quitSafely()
         gestureExecutor.shutdownNow()
         super.onDestroy()
+    }
+
+    /**
+     * Records an observed degradation without discarding the service object; a later healthy
+     * probe or reconnect clears it. Keeps UI/status from reporting "running" while degraded.
+     */
+    fun noteConnectionFailure(reason: String) {
+        if (connectionFailureHint == reason && _running.value.not()) return
+        connectionFailureHint = reason
+        if (instance === this && isConnected) _running.value = false
+        Log.w(TAG, "AccessibilityService degraded: $reason")
+    }
+
+    fun markInteractionHealthy() {
+        val hadFailure = connectionFailureHint != null
+        if (hadFailure) connectionFailureHint = null
+        if (instance === this && isConnected && !_running.value) {
+            _running.value = true
+        } else if (hadFailure) {
+            Log.i(TAG, "AccessibilityService interaction healthy again")
+        }
+    }
+
+    /**
+     * Lightweight liveness probe for the app-side accessibility interaction connection.
+     * AOSP's getWindows()/getRootInActiveWindow() return empty/null when the interaction
+     * connection cache lost this service's connection id (the state observed after a
+     * system-side crash where onUnbind was never delivered).
+     */
+    fun isInteractionResponsive(): Boolean {
+        if (!isConnected) return false
+        val responsive = try {
+            windows.isNotEmpty() || rootInActiveWindow != null
+        } catch (_: Throwable) {
+            false
+        }
+        if (responsive) {
+            markInteractionHealthy()
+        } else {
+            noteConnectionFailure("no_windows_or_active_root")
+        }
+        return responsive
     }
 
     override fun onAccessibilityEvent(event: AccessibilityEvent?) {
@@ -241,6 +311,7 @@ class RikkaAccessibilityService : AccessibilityService() {
                                     // resume(onCancellation) closes the race with a
                                     // cancellation/timeout arriving on another thread: if the
                                     // continuation is already inactive the bitmap is recycled here.
+                                    markInteractionHealthy()
                                     cont.resume(ScreenshotOutcome.Success(bitmap)) { _, _, _ ->
                                         bitmap.recycle()
                                     }
@@ -259,6 +330,12 @@ class RikkaAccessibilityService : AccessibilityService() {
                                     ERROR_TAKE_SCREENSHOT_NO_ACCESSIBILITY_ACCESS -> "no_access"
                                     ERROR_TAKE_SCREENSHOT_INTERNAL_ERROR -> "internal_error"
                                     else -> "error_code_$errorCode"
+                                }
+                                if (reason == "internal_error") {
+                                    // AccessibilityService.takeScreenshot reports internal_error
+                                    // when AccessibilityInteractionClient has no connection for
+                                    // this service (e.g. stale singleton after system crash).
+                                    noteConnectionFailure("screenshot_internal_error")
                                 }
                                 if (cont.isActive) cont.resume(ScreenshotOutcome.Failure(reason))
                             }

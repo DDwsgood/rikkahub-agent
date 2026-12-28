@@ -18,17 +18,16 @@ import me.rerere.ai.core.Tool
 import me.rerere.ai.ui.UIMessagePart
 import me.rerere.rikkahub.data.ai.AgentTurnTracker
 import me.rerere.rikkahub.data.ai.tools.ToolInvocationContext
-import me.rerere.rikkahub.service.RikkaAccessibilityService
 
 private suspend fun waitForForegroundPackage(
     expectedPkg: String,
     timeoutMs: Long = 2500,
     stepMs: Long = 150,
 ): String? {
+    val svc = AccessibilityServiceHandle.activeService() ?: return null
     val deadline = System.currentTimeMillis() + timeoutMs
     var current: String? = null
     while (System.currentTimeMillis() < deadline) {
-        val svc = RikkaAccessibilityService.instance ?: return null
         current = svc.rootInActiveWindow?.packageName?.toString()
         if (current == expectedPkg) return current
         delay(stepMs)
@@ -109,7 +108,7 @@ class ContextAppLauncherPlatform(private val context: Context) : AppLauncherPlat
     }
 
     override suspend fun waitForForeground(expectedPkg: String, keyguardLocked: Boolean): AppLaunchForegroundState {
-        val accessibilityRunning = RikkaAccessibilityService.instance != null
+        val accessibilityRunning = AccessibilityServiceHandle.activeService() != null
         val finalForeground = if (accessibilityRunning && !keyguardLocked) {
             waitForForegroundPackage(expectedPkg)
         } else null
@@ -236,7 +235,7 @@ fun launchAppTool(
                                         "but reading, clicking, typing, swiping, keyboard input, and global actions are blocked while it is in the foreground."
                                 )
                             }
-                            RikkaAccessibilityService.instance?.let { svc ->
+                            AccessibilityServiceHandle.activeService()?.let { svc ->
                                 put("after", screenStateJson(svc, screenChanged = null, safetyConfig = safetyConfig))
                             }
                         }.toString()
@@ -734,7 +733,7 @@ fun launchActivityTool(
                                     "but screen automation is blocked while it is in the foreground."
                             )
                         }
-                        RikkaAccessibilityService.instance?.let { svc ->
+                        AccessibilityServiceHandle.activeService()?.let { svc ->
                             put("after", screenStateJson(svc, screenChanged = null, safetyConfig = safetyConfig))
                         }
                     }.toString()

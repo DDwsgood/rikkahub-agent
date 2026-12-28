@@ -71,7 +71,20 @@ abort; individual grant commands are best-effort because OEM/Android versions ma
   `enabled_notification_listeners` (existing entries are preserved), sets
   `accessibility_enabled=1`, and runs best-effort `cmd notification allow_listener`,
 - adds the package to the Doze battery-optimization whitelist,
-- launches `excp.rikkahub.bot.debug/me.rerere.rikkahub.RouteActivity`.
+- launches `excp.rikkahub.bot.debug/me.rerere.rikkahub.RouteActivity`,
+- verifies the Rikka accessibility service via `adb shell dumpsys accessibility` after launch:
+  if the service is enabled but listed in `Crashed services` or absent from `Bound services`
+  after a short bind wait, the script logs a warning and reconnects **only** the Rikka component
+  by removing and re-appending its entry in `enabled_accessibility_services` (other user
+  services are preserved) and re-asserting `accessibility_enabled=1`. This check is skipped
+  under `--no-grants`/`--dry-run`; fake-adb scenarios are covered by
+  `scripts/device-debug/test_setup_device.sh`.
+
+**Android 16 note:** `adb shell am force-stop excp.rikkahub.bot.debug` clears the Rikka entry
+from `enabled_accessibility_services` (other accessibility services remain). After any
+force-stop, rerun `scripts/device-debug/setup_device.sh --skip-install` (grants enabled, not
+`--no-grants`) or re-enable RikkaHub in Settings → Accessibility before relying on screen
+automation; merely relaunching the app does not restore the accessibility service.
 
 Revert those grants/settings later:
 
@@ -602,8 +615,20 @@ and cleanup.
 
 ### (d) Screen safety / accessibility
 
-1. After `setup_device.sh`, check `STATUS.permissions`: `accessibilityEnabled`, 
+1. After `setup_device.sh`, check `STATUS.permissions`: `accessibilityEnabled`,
    `accessibilityRunning`, `notificationListenerEnabled/Bound`, `overlay` should be true.
+   `accessibilityRunning` is now operational (enabled in Settings, present in the system's
+   bound-service list, lifecycle-connected and interaction-responsive) rather than merely
+   "singleton exists". Related diagnostics: `accessibilityBoundOrConnected`,
+   `accessibilityInstancePresent`, `accessibilityLifecycleConnected`, `accessibilitySystemBound`,
+   `accessibilityResponsive` (when probed), `accessibilityCrashedHint`, and
+   `accessibilityNotActiveReason`. If `accessibilityCrashedHint` is true or
+   `accessibilityRunning` is false while `accessibilityEnabled` is true, rerun
+   `scripts/device-debug/setup_device.sh --skip-install` (or toggle RikkaHub off/on in
+   Settings → Accessibility) and confirm `dumpsys accessibility` shows the service under
+   `Bound services` and not `Crashed services`. Screen tools/screenshot capture fail closed with
+   a service-not-active envelope/reason when the service is stale or unresponsive instead of
+   claiming it is running.
 2. Open a protected app from `ScreenSafetyGuard`'s default list (banking/payment/password
    manager) or add a custom protected package in Settings → Accessibility; attempt screen
    automation/reading; verify actions are blocked fail-closed and `STATUS.screenSafety.recentHits`
@@ -650,6 +675,11 @@ and cleanup.
 - Run `collect_diagnostics.py`; confirm `collection_summary.txt` shows loaded/redacted secret
   counts and inspect text artifacts for any raw keys (the script replaces known values and
   `Bearer`/`sk-` patterns before writing). Never paste raw logcat/screenshots into public issues.
+- Debug APK OkHttp HEADERS logging uses a redacting logger: sensitive request/response headers
+  (`Authorization`, `Proxy-Authorization`, `Cookie`, `Set-Cookie`, `x-api-key` and other
+  `-api-key`/`-token`/secret/password/credential header names) and URL userinfo/query values
+  are logged as `***`; method/path/status and non-sensitive headers are retained. Release builds
+  do not add the interceptor. `collect_diagnostics.py` still redacts logcat as defense in depth.
 - Check logcat volume/errors for `DebugBridge` (`adb logcat -d -s DebugBridge`); receiver logs
   only action/ok/report file name/exception class, never config values.
 - Optional performance evidence: `adb shell dumpsys meminfo excp.rikkahub.bot.debug` and app
@@ -720,7 +750,13 @@ no longer needed.
   appops; unrelated appops configured on that debug package may be reset.
 - Redaction skips values shorter than 3 chars and common boolean/log words to avoid destroying
   logs; it cannot cover arbitrary unlisted encodings (e.g. compressed/encrypted/split secrets) or
-  binaries such as screenshots.
+  binaries such as screenshots. The debug OkHttp logger redacts known sensitive header names
+  and all URL query values/userinfo, but arbitrary custom headers/body content are not logged at
+  HEADERS level; still treat raw device logs as sensitive.
+- Android 16 `am force-stop` removes the Rikka entry from `enabled_accessibility_services`;
+  rerun `setup_device.sh --skip-install` (or re-enable the service) after force-stopping, and
+  check `STATUS.permissions.accessibilityCrashedHint`/`accessibilityRunning` if automation
+  starts failing with service-not-active or screenshot `internal_error`.
 - `SHELL_PROBE` needs an already-READY workspace rootfs; it follows the latest scratch overlay
   contract: task-private minimal safe `/etc`, `/opt`, `/usr/local` (with `uv`/`fd` shims),
   `/srv`, `/mnt`, `/media`, `/root`, `/home`, `/tmp`, `/var` (writable log/cache/tmp/lib/run),

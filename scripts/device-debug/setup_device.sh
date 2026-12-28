@@ -807,6 +807,114 @@ remove_secure_component() {
   fi
 }
 
+accessibility_dumpsys_output() {
+  local out
+  if ! out="$("${ADB[@]}" shell dumpsys accessibility 2>/dev/null)"; then
+    return 1
+  fi
+  out="${out//$'\r'/}"
+  if [[ -z "${out//[[:space:]]/}" ]]; then
+    return 1
+  fi
+  if adb_output_has_error "$out"; then
+    return 1
+  fi
+  printf '%s' "$out"
+}
+
+accessibility_bound_block() {
+  awk '
+    index($0, "Enabled services:") { grab = 0; next }
+    index($0, "Bound services:{") { grab = 1 }
+    grab { print }
+  '
+}
+
+accessibility_crashed_block() {
+  awk '
+    index($0, "Client list info:") { grab = 0 }
+    index($0, "Crashed services:") { grab = 1 }
+    grab { print }
+  '
+}
+
+accessibility_service_crashed() {
+  local out="$1" block
+  block="$(printf '%s\n' "$out" | accessibility_crashed_block)"
+  printf '%s\n' "$block" | grep -Fq "$ACCESSIBILITY_COMP" ||
+    printf '%s\n' "$block" | grep -Fq "RikkaAccessibilityService"
+}
+
+accessibility_service_bound() {
+  local out="$1" block
+  block="$(printf '%s\n' "$out" | accessibility_bound_block)"
+  printf '%s\n' "$block" | grep -Fq "$ACCESSIBILITY_COMP" ||
+    printf '%s\n' "$block" | grep -Fq "RikkaAccessibilityService" ||
+    printf '%s\n' "$block" | grep -Fq "label=Rikkahub Bot"
+}
+
+# Verify the Rikka accessibility service is actually bound (not crashed/stale) after setup.
+# Only the Rikka entry is toggled in enabled_accessibility_services; other user services are
+# preserved untouched. Skipped with --no-grants/--dry-run.
+ensure_accessibility_service_bound() {
+  if [[ "${NO_GRANTS:-0}" -ne 0 ]]; then
+    say "Skipping accessibility bind check (--no-grants)"
+    return 0
+  fi
+  if [[ "$DRY_RUN" -eq 1 ]]; then
+    say "[dry-run] adb shell dumpsys accessibility (verify Rikka service is bound, not crashed; reconnect only the Rikka entry if needed)"
+    return 0
+  fi
+  local enabled out crashed bound waits state_detail
+  enabled="$(get_secure_setting enabled_accessibility_services)"
+  case ":${enabled}:" in
+    *":${ACCESSIBILITY_COMP}:"*) ;;
+    *)
+      echo "Warning: Rikka accessibility service is not listed in enabled_accessibility_services; re-adding only the Rikka entry." >&2
+      append_secure_component "enabled_accessibility_services" "$ACCESSIBILITY_COMP"
+      adb_best_effort shell settings put secure accessibility_enabled 1
+      ;;
+  esac
+  waits=0
+  while true; do
+    if ! out="$(accessibility_dumpsys_output)"; then
+      echo "Warning: could not read dumpsys accessibility; skipping Rikka bind/crash verification." >&2
+      return 0
+    fi
+    crashed=0
+    bound=0
+    if accessibility_service_crashed "$out"; then crashed=1; fi
+    if accessibility_service_bound "$out"; then bound=1; fi
+    if [[ "$crashed" -eq 0 && "$bound" -eq 1 ]]; then
+      return 0
+    fi
+    # Binding can be asynchronous right after settings/launch; wait briefly unless the OS
+    # already reported the service as crashed.
+    if [[ "$crashed" -eq 1 || "$waits" -ge 4 ]]; then
+      break
+    fi
+    waits=$((waits + 1))
+    sleep 0.5
+  done
+  state_detail="not bound"
+  if [[ "$crashed" -eq 1 ]]; then
+    state_detail="crashed"
+  fi
+  echo "Warning: Rikka accessibility service is enabled but ${state_detail}; reconnecting by toggling only the Rikka entry in enabled_accessibility_services." >&2
+  remove_secure_component "enabled_accessibility_services" "$ACCESSIBILITY_COMP"
+  append_secure_component "enabled_accessibility_services" "$ACCESSIBILITY_COMP"
+  adb_best_effort shell settings put secure accessibility_enabled 1
+  sleep 0.5
+  if out="$(accessibility_dumpsys_output)"; then
+    if accessibility_service_bound "$out" && ! accessibility_service_crashed "$out"; then
+      say "Reconnected Rikka accessibility service (bound and not crashed)."
+      return 0
+    fi
+  fi
+  echo "Warning: Rikka accessibility service is still not bound after reconnect; toggle RikkaHub off/on in Settings → Accessibility or rerun setup." >&2
+  return 0
+}
+
 find_apk() {
   if [[ -n "$APK" ]]; then
     if [[ ! -f "$APK" ]]; then
@@ -1114,6 +1222,8 @@ if [[ "$DRY_RUN" -eq 0 ]]; then
     say "App process not observed yet; launch $PKG manually once from the launcher."
   fi
 fi
+
+ensure_accessibility_service_bound
 
 say ""
 say "Next:"

@@ -54,8 +54,9 @@
   header .title-wrap { min-width: 0; }
   header h1 {
     margin: 0 0 5px; font-family: var(--serif); font-size: clamp(21px, 3.4vw, 28px);
-    line-height: 1.25; font-weight: 650; letter-spacing: 0.2px;
+    line-height: 1.25; font-weight: 650; letter-spacing: 0.2px; text-wrap: balance;
   }
+  .title-short { display: none; }
   header p { margin: 0; color: var(--muted); font-size: 13px; max-width: 960px; overflow-wrap: anywhere; }
   .subtitle-short { display: none; }
   .sr-only {
@@ -236,10 +237,10 @@
   .summary-pill.expanded .chev { transform: rotate(90deg); }
   .final-card {
     border: 1px solid var(--line); background: #fff; border-radius: 14px;
-    padding: 12px 14px 10px; position: relative; min-width: 0;
+    padding: 12px 14px 10px; position: relative; min-width: 0; --measure: 660px;
   }
   .final-body {
-    font-size: 15px; line-height: 1.75; overflow-wrap: anywhere; min-width: 0; max-width: 44em;
+    font-size: 15px; line-height: 1.75; overflow-wrap: anywhere; min-width: 0; max-width: var(--measure);
   }
   .final-body > :first-child { margin-top: 0; }
   .final-body > :last-child { margin-bottom: 0; }
@@ -291,7 +292,7 @@
   .final-meta {
     display: flex; flex-wrap: wrap; align-items: center; gap: 6px; margin-top: 9px;
     padding-top: 7px; border-top: 1px dashed #e6dfd3; color: var(--muted);
-    font-size: 11.5px; line-height: 1.5; max-width: 44em;
+    font-size: 11.5px; line-height: 1.5; max-width: var(--measure);
   }
   .badge {
     display: inline-flex; align-items: center; gap: 4px; padding: 2px 8px; border-radius: 999px;
@@ -358,6 +359,8 @@
     .page { display: flex; flex-direction: column; padding: 12px 10px 26px; }
     header { order: 1; margin-bottom: 10px; }
     header h1 { font-size: 21px; }
+    .title-long { display: none; }
+    .title-short { display: inline; }
     header p { font-size: 12.5px; line-height: 1.55; }
     .subtitle-long { display: none; }
     .subtitle-short { display: block; }
@@ -376,8 +379,10 @@
     .speed-controls .speed-btn { flex: 1 1 0; min-width: 0; padding: 4px 2px; font-size: 12px; }
     .speed-controls .speed-pill { min-width: 72px; padding: 3px 6px; font-size: 12px; }
     .follow-toggle { display: none; }
-    .layout { order: 3; }
+    .layout { display: contents; }
+    .chat-wrap { order: 3; margin-bottom: 12px; }
     .stats { order: 4; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 7px; }
+    .stats .stat:last-child { grid-column: 1 / -1; }
     .stat { padding: 8px 9px; }
     .chat-scroll { height: min(64vh, 640px); min-height: 360px; padding: 12px 10px 18px; }
     .final-card { padding: 10px 10px 9px; }
@@ -386,7 +391,7 @@
     .scroll-state .hint { display: none; }
     .scroll-state .btn.mini { margin-left: auto; }
     .follow-inline { display: inline-flex; }
-    .aside { grid-template-columns: minmax(0, 1fr); }
+    .aside { order: 5; grid-template-columns: minmax(0, 1fr); }
     .chat-topbar .topbar-spec { display: none; }
     .user-bubble { font-size: 14.5px; }
   }
@@ -418,6 +423,9 @@
   @media (max-width: 420px) {
     .chat-topbar { gap: 6px; padding: 8px 10px; }
     .stat .v { font-size: 17px; }
+    .scroll-state { column-gap: 5px; }
+    .scroll-state .state-text { font-size: 11px; }
+    .scroll-state .btn.mini { padding: 3px 6px; font-size: 11px; }
   }
   @media (prefers-reduced-motion: reduce) {
     .shimmer-text, .spinner { animation: none; }
@@ -429,7 +437,7 @@
 <div class="page">
   <header>
     <div class="title-wrap">
-      <h1>Claude 流式「浮现」演示 · 官方观感复现</h1>
+      <h1><span class="title-long">Claude 流式「浮现」演示 · 官方观感复现</span><span class="title-short">Claude 流式「浮现」演示</span></h1>
       <p class="subtitle-long">基于 2026-08-24 @ClaudeDevs 公告、2026-09-23 claude.dev 工程文章，以及对官方对比视频的逐帧测量：词级纯透明度淡入（170ms、ease-out、25ms 逻辑错峰、多词重叠），代码整行、表格逐格；只更新仍在变化的尾部并受队列背压。单文件离线演示，拟合参数并非 Anthropic 官方公布值。</p>
       <p class="subtitle-short">官方视频逐帧拟合：词级纯透明度 170ms ease-out · 25ms 错峰 · 代码整行/表格逐格；单文件离线演示。</p>
     </div>
@@ -526,7 +534,7 @@
           <li>官方没有披露 Thinking、Tool use 与 Artifacts 的流式揭示方式；本页约定思考文本复用词级淡入、工具卡片作为稳定块更新，不代表官方实现。</li>
           <li>社区逆向提到的 120ms + blur(6px) 桌面关键帧仅单源且自相矛盾，未采用；本页不包含模糊揭示。</li>
           <li>单文件演示不包含真实 SSE 网络、Web Worker 分词、RikkaHub 持久化或 claude.ai 内部协议；中文按约 2–5 字切块近似短语（数字 / 日期 / 连字符词保持完整）；代码块为单色等宽文本，不含语法高亮。</li>
-          <li>已解析块不再重解析或重建，但已入队单元仍会在随后的 25ms 错峰中继续揭示；常规文本流队列高水位为 4 个单元，标题/列表/引用等整行事件一次入队整行单元（峰值队列 ≤24），并通过懒挂载保证空壳不先行。</li>
+          <li>已解析块不再重解析或重建，但已入队单元仍会在随后的 25ms 错峰中继续揭示；常规文本流队列高水位为 4 个单元，标题/列表/引用等整行事件一次入队整行单元，正常流式播放峰值队列 ≤24（跳到结尾为立即落定，不计入峰值），并通过懒挂载保证空壳不先行。</li>
           <li>prefers-reduced-motion 按社区通行做法直接显示文本；官方是否支持未确认。官方预告的 Electron/Chromium/Node.js 续篇截至 2026-12-28 尚未发布。</li>
         </ul>
       </section>
@@ -699,7 +707,8 @@ const runtime = {
   messageCount: 0,
   totalUnits: 0,
   backpressure: false,
-  frameStats: { samples: 0, sum: 0, max: 0, last: 0 },
+  skipping: false,
+  frameStats: { samples: 0, sum: 0, max: 0, last: 0, buckets: new Array(51).fill(0) },
   stats: {
     wire: 0, admitted: 0, words: 0, lines: 0, cells: 0,
     peakActive: 0, peakQueue: 0, finalMounts: 0, finishedBlocks: 0, activeBlocks: 0, revealedBlocks: 0,
@@ -887,6 +896,16 @@ function enqueueUnit(msg, unit) {
     rowParent: unit.rowParent || null,
   };
   if (normalized.block) normalized.block.totalUnits++;
+  if (runtime.skipping) {
+    prepareUnitMount(normalized);
+    runtime.stats.admitted++;
+    if (normalized.kind === 'line') runtime.stats.lines++;
+    else if (normalized.kind === 'cell') runtime.stats.cells++;
+    else runtime.stats.words++;
+    appendPlainUnit(normalized);
+    markUnitSettled(normalized);
+    return;
+  }
   if (reducedMotion) {
     admitUnit(normalized);
     return;
@@ -1756,6 +1775,12 @@ function formatEta(ms) {
   return m + 'm ' + String(r).padStart(2, '0') + 's';
 }
 
+function formatShortEta(ms) {
+  const sec = Math.max(0, ms / 1000);
+  if (sec < 10) return (Math.round(sec * 10) / 10) + 's';
+  return formatEta(ms);
+}
+
 function countAnswerUnits(markdown) {
   let count = tokenizeUnits(REASONING_1).length + tokenizeUnits(REASONING_2).length;
   const lines = markdown.split('\n');
@@ -1825,6 +1850,7 @@ function completeTurn() {
   ensureFinalVisible(msg);
   runtime.phase = 'done';
   runtime.backpressure = false;
+  runtime.skipping = false;
   msg.status = 'done';
   for (const step of msg.toolSteps) {
     step.running = false;
@@ -1838,7 +1864,7 @@ function completeTurn() {
   updateFinalMeta(msg);
   addLog('完成：队列与淡入已收敛；过程折叠，最终块未重建');
   setStateText('完成', '队列与淡入已收敛');
-  updateScrollStateText('滚动跟随：已生成完成');
+  updateScrollStateText('滚动跟随：已完成');
   updateButtons();
   updateStats();
   followBottomIfNeeded();
@@ -1868,13 +1894,14 @@ function resetDemo() {
   runtime.phase = 'idle';
   runtime.lastFrameReal = null;
   runtime.lastFrameMs = 0;
-  runtime.frameStats = { samples: 0, sum: 0, max: 0, last: 0 };
+  runtime.frameStats = { samples: 0, sum: 0, max: 0, last: 0, buckets: new Array(51).fill(0) };
   runtime.streamElapsed = 0;
   runtime.events = [];
   runtime.eventIndex = 0;
   runtime.eventsDone = false;
   runtime.admitAcc = 0;
   runtime.backpressure = false;
+  runtime.skipping = false;
   runtime.queue = [];
   runtime.activeMsg = null;
   runtime.messageCount = 0;
@@ -1883,6 +1910,7 @@ function resetDemo() {
   resetRuntimeStats();
   renderEmptyHint();
   els.frameLog.innerHTML = '<li>等待开始…</li>';
+  if (reducedMotion) addLog('prefers-reduced-motion 已启用：文本立即显示，不做淡入');
   els.autoFollow.checked = true;
   if (els.autoFollowSmall) els.autoFollowSmall.checked = true;
   els.chatScroll.scrollTop = 0;
@@ -1916,8 +1944,9 @@ function startTurn() {
   runtime.backpressure = false;
   runtime.queue = [];
   runtime.totalUnits = Math.ceil(countAnswerUnits(LONG_ANSWER) * 1.03);
-  runtime.frameStats = { samples: 0, sum: 0, max: 0, last: 0 };
+  runtime.frameStats = { samples: 0, sum: 0, max: 0, last: 0, buckets: new Array(51).fill(0) };
   runtime.lastFrameMs = 0;
+  runtime.skipping = false;
   runtime.phase = 'streaming';
   createAssistantMessage();
   updateButtons();
@@ -1946,7 +1975,7 @@ function stopTurn() {
   }
   addLog('停止：不再接收新片段并暂停队列；已开始的淡入已落定');
   setStateText('已停止', '保留片段，可继续');
-  updateScrollStateText('滚动跟随：已停止（可继续）');
+  updateScrollStateText('滚动跟随：已停止');
   updateButtons();
   updateStats();
 }
@@ -1968,22 +1997,27 @@ function skipToEnd() {
   if (runtime.phase === 'idle' || runtime.phase === 'done') return;
   const msg = runtime.activeMsg;
   if (!msg) return;
-  while (runtime.eventIndex < runtime.events.length) {
-    applyChunk(msg, runtime.events[runtime.eventIndex].chunk);
-    runtime.eventIndex++;
+  runtime.skipping = true;
+  try {
+    while (runtime.eventIndex < runtime.events.length) {
+      applyChunk(msg, runtime.events[runtime.eventIndex].chunk);
+      runtime.eventIndex++;
+    }
+    if (!runtime.eventsDone) {
+      runtime.eventsDone = true;
+      endParser(msg);
+    }
+    if (runtime.events.length) runtime.streamElapsed = runtime.events[runtime.events.length - 1].at;
+    finishActiveAnimsInstant();
+    finishBlockAnimsInstant();
+    drainQueueInstant();
+  } finally {
+    runtime.skipping = false;
   }
-  if (!runtime.eventsDone) {
-    runtime.eventsDone = true;
-    endParser(msg);
-  }
-  if (runtime.events.length) runtime.streamElapsed = runtime.events[runtime.events.length - 1].at;
-  finishActiveAnimsInstant();
-  finishBlockAnimsInstant();
-  drainQueueInstant();
   ensureFinalVisible(msg);
   runtime.phase = 'draining';
   runtime.backpressure = false;
-  addLog('跳到结尾：剩余事件与队列立即落定');
+  addLog('跳到结尾：剩余事件与队列立即落定（跳过阶段不计入峰值队列）');
   maybeFinishTurn(true);
   updateStats();
 }
@@ -2044,6 +2078,7 @@ function frame(now) {
     fs.sum += rawDelta;
     fs.last = rawDelta;
     if (rawDelta > fs.max) fs.max = rawDelta;
+    fs.buckets[Math.min(50, Math.floor(rawDelta / 2))]++;
   }
 
   if (activePhase) {
@@ -2088,6 +2123,10 @@ function updateStats() {
   } else if (runtime.phase === 'done') {
     setText(els.statEta, '0s');
     setText(els.statEtaSub, '已完成');
+  } else if (runtime.phase === 'draining') {
+    const tailLogical = runtime.queue.length * STAGGER_MS + (runtime.queue.length || runtime.activeAnims.size ? FADE_MS : 0);
+    setText(els.statEta, '约 ' + formatShortEta(tailLogical / runtime.speed));
+    setText(els.statEtaSub, '收尾：队列 ' + runtime.queue.length + ' · 等待最后淡出');
   } else {
     const remaining = Math.max(1, runtime.totalUnits - s.admitted);
     const overheadMs = Math.min(900, remaining * 1.4);
@@ -2099,7 +2138,16 @@ function updateStats() {
   const fs = runtime.frameStats;
   if (fs.samples > 0) {
     setText(els.statFrame, fs.last.toFixed(1) + 'ms');
-    setText(els.statFrameSub, '流式均值 ' + (fs.sum / fs.samples).toFixed(1) + 'ms · 最大 ' + fs.max.toFixed(1) + 'ms');
+    let p95 = fs.max;
+    if (fs.buckets) {
+      const target = Math.max(1, Math.ceil(fs.samples * 0.95));
+      let acc = 0;
+      for (let i = 0; i < fs.buckets.length; i++) {
+        acc += fs.buckets[i];
+        if (acc >= target) { p95 = Math.min(fs.max, (i + 1) * 2); break; }
+      }
+    }
+    setText(els.statFrameSub, '流式均值 ' + (fs.sum / fs.samples).toFixed(1) + 'ms · p95 ' + p95.toFixed(1) + 'ms');
   } else {
     setText(els.statFrame, '—');
     setText(els.statFrameSub, '仅在流式/收尾阶段采样');
@@ -2121,17 +2169,17 @@ function updateButtons() {
 function scrollActiveLabel() {
   if (runtime.phase === 'streaming') return '滚动跟随：跟随中';
   if (runtime.phase === 'draining') return '滚动跟随：收尾中';
-  if (runtime.phase === 'done') return '滚动跟随：已生成完成';
-  if (runtime.phase === 'paused') return '滚动跟随：已停止（可继续）';
+  if (runtime.phase === 'done') return '滚动跟随：已完成';
+  if (runtime.phase === 'paused') return '滚动跟随：已停止';
   return '滚动跟随：空闲';
 }
 
 function scrollAwayLabel() {
-  if (runtime.phase === 'done') return '滚动跟随：已生成完成（可回到底部）';
-  if (runtime.phase === 'paused') return '滚动跟随：已停止（可继续）';
+  if (runtime.phase === 'done') return '滚动跟随：已完成';
+  if (runtime.phase === 'paused') return '滚动跟随：已停止';
   if (runtime.phase === 'idle') return '滚动跟随：空闲';
-  if (runtime.phase === 'draining') return '滚动跟随：收尾中（用户上滑）';
-  return '滚动跟随：已暂停（用户上滑）';
+  if (runtime.phase === 'draining') return '滚动跟随：收尾中';
+  return '滚动跟随：已暂停';
 }
 
 function followBottomIfNeeded() {
@@ -2187,9 +2235,7 @@ els.btnBottom.addEventListener('click', () => {
   runtime.follow.autoScrolling = true;
   els.chatScroll.scrollTop = els.chatScroll.scrollHeight;
   requestAnimationFrame(() => { runtime.follow.autoScrolling = false; });
-  updateScrollStateText(runtime.phase === 'streaming' || runtime.phase === 'draining'
-    ? scrollActiveLabel()
-    : runtime.phase === 'done' ? '滚动跟随：已生成完成（已回到底部）' : '滚动跟随：空闲（已回到底部）');
+  updateScrollStateText(scrollActiveLabel());
 });
 
 els.autoFollow.addEventListener('change', () => applyAutoFollow(els.autoFollow.checked));

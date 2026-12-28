@@ -280,7 +280,8 @@ private fun GenerationTab(bot: Assistant, onUpdate: ((Assistant) -> Assistant) -
                             if (wasFocused && !state.isFocused) {
                                 updated = updated.syncExternal(external)
                                 val resolution = resolveMaxTokensDraft(updated.text, bot.maxTokens)
-                                updated = updated.copy(text = resolution.text)
+                                // Keep showing the authoritative value until an accepted value echoes back.
+                                updated = updated.copy(text = external)
                                 if (resolution.commit) {
                                     onUpdate { it.copy(maxTokens = resolution.value) }
                                 }
@@ -385,7 +386,8 @@ private fun DecimalField(
                 if (wasFocused && !state.isFocused) {
                     updated = updated.syncExternal(external)
                     val resolution = resolveDecimalDraft(updated.text, value, range)
-                    updated = updated.copy(text = resolution.text)
+                    // Keep showing the authoritative value until an accepted value is echoed back.
+                    updated = updated.copy(text = external)
                     resolution.commit?.let(onCommit)
                 }
                 draft = updated.onFocusChanged(state.isFocused)
@@ -427,7 +429,8 @@ private fun ContextLimitField(value: Int, onCommit: (Int) -> Unit) {
                 if (wasFocused && !state.isFocused) {
                     updated = updated.syncExternal(value.toString())
                     val resolution = resolveIntDraft(updated.text, value)
-                    updated = updated.copy(text = resolution.text)
+                    // Keep showing the authoritative value until an accepted value is echoed back.
+                    updated = updated.copy(text = value.toString())
                     resolution.commit?.let(onCommit)
                 }
                 draft = updated.onFocusChanged(state.isFocused)

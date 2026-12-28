@@ -33,15 +33,13 @@ fun <T : Number> OutlinedNumberInput(
     }
     OutlinedTextField(
         modifier = modifier.onFocusChanged { state ->
-            val wasFocused = draft.focused
-            var updated = draft
-            if (wasFocused && !state.isFocused) {
-                updated = updated.syncExternal(value.toString())
-                val resolution = resolveNumberDraft(value, updated.text)
-                updated = updated.copy(text = resolution.text)
-                resolution.commit?.let(onValueChange)
+            if (draft.focused && !state.isFocused) {
+                val blur = resolveNumberBlur(draft, value)
+                draft = blur.draft
+                blur.commit?.let(onValueChange)
+            } else {
+                draft = draft.onFocusChanged(state.isFocused)
             }
-            draft = updated.onFocusChanged(state.isFocused)
         },
         value = draft.text,
         onValueChange = { newValue ->
@@ -71,15 +69,13 @@ fun <T : Number> NumberInput(
     }
     TextField(
         modifier = modifier.onFocusChanged { state ->
-            val wasFocused = draft.focused
-            var updated = draft
-            if (wasFocused && !state.isFocused) {
-                updated = updated.syncExternal(value.toString())
-                val resolution = resolveNumberDraft(value, updated.text)
-                updated = updated.copy(text = resolution.text)
-                resolution.commit?.let(onValueChange)
+            if (draft.focused && !state.isFocused) {
+                val blur = resolveNumberBlur(draft, value)
+                draft = blur.draft
+                blur.commit?.let(onValueChange)
+            } else {
+                draft = draft.onFocusChanged(state.isFocused)
             }
-            draft = updated.onFocusChanged(state.isFocused)
         },
         value = draft.text,
         onValueChange = { newValue ->
@@ -99,15 +95,41 @@ private fun <T : Number> T.numberKeyboardType(): KeyboardType =
 internal data class NumberDraftResolution<T : Number>(val text: String, val commit: T?)
 
 /**
- * Normalize a number draft on focus loss. Invalid/empty input reverts to [value]; valid input
- * is canonicalized and committed only when it differs from [value].
+ * Resolve a number draft on focus loss without assuming the caller accepts [commit].
+ *
+ * [text] is always the authoritative external text. The parsed value is only displayed after
+ * the caller echoes an accepted (or clamped) value back through [DraftTextState.syncExternal];
+ * if the callback rejects the value, the field immediately falls back to [value].
  */
 internal fun <T : Number> resolveNumberDraft(value: T, rawText: String): NumberDraftResolution<T> {
+    val externalText = value.toString()
     val parsed = parseNumberInput(value, rawText)
-    if (parsed == null) return NumberDraftResolution(value.toString(), null)
+        ?: return NumberDraftResolution(externalText, null)
     return NumberDraftResolution(
-        text = parsed.toString(),
+        text = externalText,
         commit = parsed.takeIf { it != value },
+    )
+}
+
+internal data class NumberBlurResolution<T : Number>(
+    val draft: DraftTextState,
+    val commit: T?,
+)
+
+/**
+ * Full blur transition for shared number inputs: reconcile against the latest external value,
+ * resolve the edited text, and keep showing the external value until an accepted value is
+ * echoed back by the caller.
+ */
+internal fun <T : Number> resolveNumberBlur(
+    draft: DraftTextState,
+    value: T,
+): NumberBlurResolution<T> {
+    val synced = draft.syncExternal(value.toString())
+    val resolution = resolveNumberDraft(value, synced.text)
+    return NumberBlurResolution(
+        draft = synced.copy(text = resolution.text).onFocusChanged(false),
+        commit = resolution.commit,
     )
 }
 

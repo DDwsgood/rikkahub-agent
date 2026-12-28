@@ -150,6 +150,44 @@ private fun normalizeDecimal(raw: String): String? {
 
 internal data class DecimalDraftResolution(val text: String, val commit: Float?)
 
+internal data class NullableDecimalDraftResolution(
+    val text: String,
+    val hasCommit: Boolean,
+    val commit: Double?,
+)
+
+/**
+ * Resolve an optional decimal draft (e.g. a max-price limit) on focus loss.
+ *
+ * Blank input means clearing to null, invalid non-blank input reverts without committing, and
+ * valid input yields a candidate only when it differs from [externalValue]. [text] is always
+ * the authoritative external text until the caller echoes an accepted value back.
+ */
+internal fun resolveNullableDecimalDraft(
+    rawText: String,
+    externalValue: Double?,
+): NullableDecimalDraftResolution {
+    val externalText = externalValue?.toString().orEmpty()
+    val blank = rawText.all { it.isWhitespace() || Character.isSpaceChar(it) }
+    if (blank) {
+        return NullableDecimalDraftResolution(
+            text = externalText,
+            hasCommit = externalValue != null,
+            commit = null,
+        )
+    }
+    val parsed = parseDecimalDoubleOrNull(rawText) ?: return NullableDecimalDraftResolution(
+        text = externalText,
+        hasCommit = false,
+        commit = null,
+    )
+    return NullableDecimalDraftResolution(
+        text = externalText,
+        hasCommit = parsed != externalValue,
+        commit = parsed,
+    )
+}
+
 /**
  * Normalize a decimal draft on focus loss. Comma and dot decimal separators are accepted.
  * Non-finite/invalid input reverts, values clamp into [range], and no commit is emitted when
@@ -217,7 +255,8 @@ fun IntDraftField(
                     // the LaunchedEffect sync.
                     updated = updated.syncExternal(value.toString())
                     val resolution = resolveIntDraft(updated.text, value, range)
-                    updated = updated.copy(text = resolution.text)
+                    // Keep showing the authoritative value until an accepted value is echoed back.
+                    updated = updated.copy(text = value.toString())
                     resolution.commit?.let(onCommit)
                 }
                 draft = updated.onFocusChanged(state.isFocused)

@@ -34,6 +34,7 @@ import androidx.compose.material3.SuggestionChipDefaults
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -42,6 +43,7 @@ import androidx.compose.foundation.background
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.style.TextOverflow
@@ -71,7 +73,9 @@ import me.rerere.rikkahub.data.api.HuggingFaceModelSearch
 import me.rerere.rikkahub.data.datastore.DEFAULT_PROVIDERS
 import me.rerere.hugeicons.stroke.View
 import me.rerere.hugeicons.stroke.ViewOff
+import me.rerere.rikkahub.ui.components.ui.DraftTextState
 import me.rerere.rikkahub.ui.components.ui.parseDecimalDoubleOrNull
+import me.rerere.rikkahub.ui.components.ui.resolveNullableDecimalDraft
 import me.rerere.rikkahub.ui.context.LocalToaster
 import me.rerere.rikkahub.ui.pages.setting.locallm.SettingLocalLlmViewModel
 import me.rerere.rikkahub.ui.theme.JetbrainsMono
@@ -564,61 +568,17 @@ private fun OpenRouterRoutingSection(
         style = MaterialTheme.typography.bodySmall,
         color = MaterialTheme.colorScheme.onSurfaceVariant,
     )
-    // Local edit buffers so a partial decimal entry ("0.") isn't snapped away while typing:
-    // the parsed Double drives routing, the raw text drives the field.
-    var promptPriceText by remember { mutableStateOf(routing.maxPricePrompt?.toString() ?: "") }
-    var completionPriceText by remember { mutableStateOf(routing.maxPriceCompletion?.toString() ?: "") }
     Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-        OutlinedTextField(
-            value = promptPriceText,
-            onValueChange = {
-                promptPriceText = it
-                when {
-                    it.isBlank() -> onChange(routing.copy(maxPricePrompt = null))
-                    else -> parseDecimalDoubleOrNull(it)?.let { price ->
-                        onChange(routing.copy(maxPricePrompt = price))
-                    }
-                }
-            },
-            isError = promptPriceText.isNotBlank() && parseDecimalDoubleOrNull(promptPriceText) == null,
-            label = { Text(stringResource(R.string.provider_openrouter_max_price_prompt)) },
-            singleLine = true,
-            trailingIcon = {
-                if (promptPriceText.isNotEmpty()) {
-                    IconButton(onClick = {
-                        promptPriceText = ""
-                        onChange(routing.copy(maxPricePrompt = null))
-                    }) {
-                        Icon(HugeIcons.Cancel01, contentDescription = stringResource(R.string.accessibility_clear_text))
-                    }
-                }
-            },
+        MaxPriceField(
+            value = routing.maxPricePrompt,
+            onValueChange = { price -> onChange(routing.copy(maxPricePrompt = price)) },
+            label = stringResource(R.string.provider_openrouter_max_price_prompt),
             modifier = Modifier.weight(1f),
         )
-        OutlinedTextField(
-            value = completionPriceText,
-            onValueChange = {
-                completionPriceText = it
-                when {
-                    it.isBlank() -> onChange(routing.copy(maxPriceCompletion = null))
-                    else -> parseDecimalDoubleOrNull(it)?.let { price ->
-                        onChange(routing.copy(maxPriceCompletion = price))
-                    }
-                }
-            },
-            isError = completionPriceText.isNotBlank() && parseDecimalDoubleOrNull(completionPriceText) == null,
-            label = { Text(stringResource(R.string.provider_openrouter_max_price_completion)) },
-            singleLine = true,
-            trailingIcon = {
-                if (completionPriceText.isNotEmpty()) {
-                    IconButton(onClick = {
-                        completionPriceText = ""
-                        onChange(routing.copy(maxPriceCompletion = null))
-                    }) {
-                        Icon(HugeIcons.Cancel01, contentDescription = stringResource(R.string.accessibility_clear_text))
-                    }
-                }
-            },
+        MaxPriceField(
+            value = routing.maxPriceCompletion,
+            onValueChange = { price -> onChange(routing.copy(maxPriceCompletion = price)) },
+            label = stringResource(R.string.provider_openrouter_max_price_completion),
             modifier = Modifier.weight(1f),
         )
     }
@@ -631,6 +591,55 @@ private fun OpenRouterRoutingSection(
         },
         label = { Text(stringResource(R.string.provider_openrouter_quantizations)) },
         modifier = Modifier.fillMaxWidth(),
+    )
+}
+
+@Composable
+private fun MaxPriceField(
+    value: Double?,
+    onValueChange: (Double?) -> Unit,
+    label: String,
+    modifier: Modifier = Modifier,
+) {
+    val external = value?.toString().orEmpty()
+    var draft by remember {
+        mutableStateOf(DraftTextState(text = external, baseline = external))
+    }
+    LaunchedEffect(external) {
+        draft = draft.syncExternal(external)
+    }
+    OutlinedTextField(
+        value = draft.text,
+        onValueChange = { text ->
+            draft = draft.onEdit(text)
+            when {
+                text.isBlank() -> onValueChange(null)
+                else -> parseDecimalDoubleOrNull(text)?.let(onValueChange)
+            }
+        },
+        modifier = modifier.onFocusChanged { state ->
+            if (draft.focused && !state.isFocused) {
+                val synced = draft.syncExternal(external)
+                val resolution = resolveNullableDecimalDraft(synced.text, value)
+                draft = synced.copy(text = resolution.text).onFocusChanged(false)
+                if (resolution.hasCommit) onValueChange(resolution.commit)
+            } else {
+                draft = draft.onFocusChanged(state.isFocused)
+            }
+        },
+        isError = draft.text.isNotBlank() && parseDecimalDoubleOrNull(draft.text) == null,
+        label = { Text(label) },
+        singleLine = true,
+        trailingIcon = {
+            if (draft.text.isNotEmpty()) {
+                IconButton(onClick = {
+                    draft = draft.onEdit("")
+                    onValueChange(null)
+                }) {
+                    Icon(HugeIcons.Cancel01, contentDescription = stringResource(R.string.accessibility_clear_text))
+                }
+            }
+        },
     )
 }
 

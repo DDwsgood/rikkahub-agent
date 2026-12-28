@@ -17,6 +17,8 @@ import org.junit.Test
 import org.junit.runner.RunWith
 import java.io.File
 import java.nio.file.Files
+import java.nio.file.LinkOption
+import java.nio.file.attribute.BasicFileAttributes
 
 @RunWith(AndroidJUnit4::class)
 class DatabaseBackupTest {
@@ -45,6 +47,12 @@ class DatabaseBackupTest {
         execSQL("INSERT INTO messages(text) VALUES ('committed only in WAL')")
         assertTrue(File(file.path + "-wal").length() > 0)
     }
+
+    private fun snapshotTempDirs(): Set<String> =
+        context.cacheDir.listFiles().orEmpty()
+            .filter { it.name.startsWith(DatabaseBackup.SNAPSHOT_TEMP_PREFIX) }
+            .map { it.name }
+            .toSet()
 
     @Test fun legacyWalIsMergedWithoutShmAndWithoutChangingOriginalArchiveFiles() {
         val source = File(directory, "source")
@@ -204,7 +212,20 @@ class DatabaseBackupTest {
             sourceFiles.forEach { it.setLastModified(fixedTime) }
             val beforeBytes = sourceFiles.associateWith { it.readBytes() }
             val beforeMtimes = sourceFiles.associateWith { it.lastModified() }
+            val beforeFileKeys = sourceFiles.associateWith { file ->
+                Files.readAttributes(
+                    file.toPath(),
+                    BasicFileAttributes::class.java,
+                    LinkOption.NOFOLLOW_LINKS,
+                ).fileKey()
+            }
+            val tempBefore = snapshotTempDirs()
             DatabaseBackup.createFileSnapshot(context, source, snapshot)
+            assertEquals(
+                "snapshot must not leave private temporary directories",
+                tempBefore,
+                snapshotTempDirs(),
+            )
             assertFalse("snapshot must be standalone without WAL", File(snapshot.path + "-wal").exists())
             assertFalse("snapshot must be standalone without SHM", File(snapshot.path + "-shm").exists())
             assertTrue("source WAL must be preserved", wal.exists())
@@ -219,6 +240,19 @@ class DatabaseBackupTest {
                     beforeMtimes.getValue(file),
                     file.lastModified(),
                 )
+                val beforeKey = beforeFileKeys.getValue(file)
+                if (beforeKey != null) {
+                    val afterKey = Files.readAttributes(
+                        file.toPath(),
+                        BasicFileAttributes::class.java,
+                        LinkOption.NOFOLLOW_LINKS,
+                    ).fileKey()
+                    assertEquals(
+                        "snapshot must not replace source inode ${file.name}",
+                        beforeKey,
+                        afterKey,
+                    )
+                }
             }
             SQLiteDatabase.openDatabase(
                 SQLiteConfiguration.configure(
@@ -232,6 +266,11 @@ class DatabaseBackupTest {
                 assertEquals("committed only in WAL", copy.stringForQuery("SELECT text FROM messages", null))
             }
             DatabaseBackup.normalize(context, snapshot)
+            assertEquals(
+                "normalize must not leave private temporary directories",
+                tempBefore,
+                snapshotTempDirs(),
+            )
         }
     }
 
@@ -264,11 +303,17 @@ class DatabaseBackupTest {
         val outside = File(directory, "outside-sidecar").apply { writeText("outside") }
         val sourceWal = File(source.path + "-wal")
         java.nio.file.Files.createSymbolicLink(sourceWal.toPath(), outside.toPath())
+        val tempBefore = snapshotTempDirs()
         val sidecarError = runCatching {
             DatabaseBackup.createFileSnapshot(context, source, File(directory, "sidecar-snapshot"))
         }.exceptionOrNull()
         assertTrue("sidecar symlink must be rejected, got $sidecarError", sidecarError is IllegalArgumentException)
         assertEquals("outside sidecar target must stay unchanged", "outside", outside.readText())
+        assertEquals(
+            "rejected sidecar symlink must not leave private temporary dirs",
+            tempBefore,
+            snapshotTempDirs(),
+        )
 
         // A dangling -wal symlink next to the source is also present under NOFOLLOW and rejected.
         java.nio.file.Files.delete(sourceWal.toPath())
@@ -291,6 +336,30 @@ class DatabaseBackupTest {
             "dangling symlink target must not be created",
             File(directory, "missing-wal-target").exists(),
         )
+        java.nio.file.Files.delete(sourceWal.toPath())
+
+        // Every sidecar suffix must reject a dangling symlink without creating the link target.
+        for (suffix in listOf("-shm", "-journal")) {
+            val link = File(source.path + suffix)
+            val missing = File(directory, "missing${suffix}-target")
+            java.nio.file.Files.createSymbolicLink(link.toPath(), missing.toPath())
+            val destination = File(directory, "dangling${suffix}-snapshot")
+            val danglingError = runCatching {
+                DatabaseBackup.createFileSnapshot(context, source, destination)
+            }.exceptionOrNull()
+            assertTrue(
+                "dangling $suffix sidecar must be rejected, got $danglingError",
+                danglingError is IllegalArgumentException,
+            )
+            assertFalse("dangling $suffix sidecar must not create destination", destination.exists())
+            assertFalse("dangling $suffix symlink target must not be created", missing.exists())
+            java.nio.file.Files.delete(link.toPath())
+        }
+        assertEquals(
+            "sidecar rejections must not leave private temporary dirs",
+            tempBefore,
+            snapshotTempDirs(),
+        )
     }
 
     @Test fun fileSnapshotCleansPartialDestinationAfterVacuumFailure() {
@@ -299,6 +368,7 @@ class DatabaseBackupTest {
             db.execSQL("CREATE TABLE messages (id INTEGER PRIMARY KEY, text TEXT)")
         }
         val destination = File(directory, "partial-destination")
+        val tempBefore = snapshotTempDirs()
         DatabaseBackup.beforeVacuumIntoForTest = { target ->
             target.writeText("partial snapshot bytes")
             throw java.io.IOException("injected vacuum failure")
@@ -311,6 +381,11 @@ class DatabaseBackupTest {
             assertFalse(
                 "failed VACUUM INTO must remove the partial destination",
                 destination.exists(),
+            )
+            assertEquals(
+                "failed VACUUM INTO must remove private temporary dirs",
+                tempBefore,
+                snapshotTempDirs(),
             )
         } finally {
             DatabaseBackup.beforeVacuumIntoForTest = null
@@ -328,12 +403,18 @@ class DatabaseBackupTest {
 
         val corrupt = File(directory, "corrupt-db").apply { writeText("not a SQLite database") }
         val corruptDestination = File(directory, "corrupt-snapshot")
+        val tempBefore = snapshotTempDirs()
         val corruptError = runCatching {
             DatabaseBackup.createFileSnapshot(context, corrupt, corruptDestination)
         }.exceptionOrNull()
         assertTrue("corrupt database must fail, got $corruptError", corruptError != null)
         assertFalse("failed snapshot must remove partial destination", corruptDestination.exists())
         assertEquals("corrupt source must be preserved", "not a SQLite database", corrupt.readText())
+        assertEquals(
+            "failed snapshot must remove private temporary dirs",
+            tempBefore,
+            snapshotTempDirs(),
+        )
     }
 
     @Test fun ftsOnlyCorruptBackupIsAcceptedAndReset() {

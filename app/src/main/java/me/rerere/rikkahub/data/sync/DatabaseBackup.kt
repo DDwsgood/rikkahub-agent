@@ -12,8 +12,10 @@ import me.rerere.rikkahub.data.db.fts.MESSAGE_FTS_CREATE_SQL
 import me.rerere.rikkahub.data.db.fts.classifyOnlyFtsCorruption
 import me.rerere.rikkahub.data.files.FileFolders
 import java.io.File
+import java.io.IOException
 import java.nio.file.Files
 import java.nio.file.LinkOption
+import java.nio.file.attribute.PosixFilePermissions
 
 private const val TAG = "DatabaseBackup"
 
@@ -22,6 +24,9 @@ internal object DatabaseBackup {
     const val WAL = "rikka_hub-wal"
     const val SHM = "rikka_hub-shm"
     const val JOURNAL = "rikka_hub-journal"
+
+    /** Prefix of private temporary directories used while copying a snapshot source. */
+    internal const val SNAPSHOT_TEMP_PREFIX = "database-file-snapshot-"
 
     /** Test seam to simulate a VACUUM INTO failure after the destination has been created. */
     @Volatile
@@ -57,9 +62,17 @@ internal object DatabaseBackup {
     /**
      * Takes a consistent, standalone snapshot directly from the database file without opening
      * Room. Used when Room cannot open the live database (migration failure, downgrade install)
-     * and by Safe Mode export. Opens the source read-only and preserves its schema version and
-     * committed WAL contents; the source files are never modified. If SQLite cannot open or
-     * vacuum the file (for example because the file is corrupt), no partial destination is left.
+     * and by Safe Mode export. The source main file and every existing `-wal`/`-shm`/`-journal`
+     * sidecar (validated with NOFOLLOW so symlinks/dangling links are rejected) are copied
+     * byte-for-byte into a unique owner-only app-private temporary directory first, and only
+     * that private copy is opened read-only and vacuumed into [destination]. The live source
+     * files and source directory are never modified or checkpointed (SQLite WAL opens/shm
+     * locking touches only the copy), preserving schema version and committed WAL contents.
+     *
+     * Copying while a live writer is active is best-effort: no cross-file lock is held across
+     * the copy, so SQLite may reject a torn snapshot; callers may fall back to raw file copies.
+     * If SQLite cannot open or vacuum the copy (for example because the file is corrupt), both
+     * the partial destination and the private temporary copy are removed.
      */
     fun createFileSnapshot(context: Context, databaseFile: File, destination: File) {
         val destinationPath = destination.toPath()
@@ -76,6 +89,7 @@ internal object DatabaseBackup {
         require(Files.isRegularFile(sourcePath, LinkOption.NOFOLLOW_LINKS)) {
             "Database file not found"
         }
+        val sourceSidecars = mutableListOf<File>()
         for (suffix in listOf("-wal", "-shm", "-journal")) {
             val sidecar = File(databaseFile.path + suffix)
             val sidecarPath = sidecar.toPath()
@@ -86,26 +100,49 @@ internal object DatabaseBackup {
                 require(Files.isRegularFile(sidecarPath, LinkOption.NOFOLLOW_LINKS)) {
                     "Database sidecar $suffix must be a regular file"
                 }
+                sourceSidecars += sidecar
             }
         }
         destination.parentFile?.let { parent ->
             check(parent.isDirectory || parent.mkdirs()) { "Cannot create snapshot directory" }
         }
-        val configuration = SQLiteConfiguration.configure(
-            context,
-            SQLiteDatabaseConfiguration(databaseFile.absolutePath, SQLiteDatabase.OPEN_READONLY)
-        )
+        val cacheDir = context.cacheDir
+        check(cacheDir.isDirectory || cacheDir.mkdirs()) {
+            "Cannot create snapshot temporary directory"
+        }
+        val tempDir = Files.createTempDirectory(cacheDir.toPath(), SNAPSHOT_TEMP_PREFIX).toFile()
         try {
+            Files.setPosixFilePermissions(
+                tempDir.toPath(),
+                PosixFilePermissions.fromString("rwx------"),
+            )
+            val copiedMain = copySnapshotSourceFile(databaseFile, tempDir)
+            for (sidecar in sourceSidecars) {
+                copySnapshotSourceFile(sidecar, tempDir)
+            }
+            val configuration = SQLiteConfiguration.configure(
+                context,
+                SQLiteDatabaseConfiguration(copiedMain.absolutePath, SQLiteDatabase.OPEN_READONLY)
+            )
             SQLiteDatabase.openDatabase(configuration, null) {
                 error("Database is corrupt")
             }.use { database ->
                 beforeVacuumIntoForTest?.invoke(destination)
                 database.execSQL("VACUUM main INTO ?", arrayOf(destination.absolutePath))
             }
+            check(Files.isRegularFile(destinationPath, LinkOption.NOFOLLOW_LINKS)) {
+                "Backup snapshot was not created"
+            }
+            check(deleteSnapshotTempDir(tempDir)) {
+                "Could not remove snapshot temporary directory"
+            }
         } catch (t: Throwable) {
-            // Never leave a partial file behind; callers may fall back to a raw file copy.
+            // Never leave a partial destination or private source copy behind; callers may
+            // fall back to a raw file copy.
             try {
-                if (Files.exists(destinationPath, LinkOption.NOFOLLOW_LINKS)) {
+                if (Files.exists(destinationPath, LinkOption.NOFOLLOW_LINKS) ||
+                    Files.isSymbolicLink(destinationPath)
+                ) {
                     Files.delete(destinationPath)
                 }
                 check(!Files.exists(destinationPath, LinkOption.NOFOLLOW_LINKS)) {
@@ -114,9 +151,22 @@ internal object DatabaseBackup {
             } catch (cleanup: Throwable) {
                 t.addSuppressed(cleanup)
             }
+            if (!deleteSnapshotTempDir(tempDir)) {
+                t.addSuppressed(IOException("Could not remove snapshot temporary directory"))
+            }
             throw t
         }
     }
+
+    private fun copySnapshotSourceFile(source: File, tempDir: File): File {
+        val copied = File(tempDir, source.name)
+        RecoveryFileOps.copyFileNoFollow(source, copied)
+        return copied
+    }
+
+    private fun deleteSnapshotTempDir(tempDir: File): Boolean =
+        RecoveryFileOps.deleteRecursivelyNoFollow(tempDir) &&
+            !Files.exists(tempDir.toPath(), LinkOption.NOFOLLOW_LINKS)
 
     /** Only opens the staged copy. The caller must place its matching WAL beside it first. */
     fun normalize(context: Context, databaseFile: File) {

@@ -105,12 +105,13 @@ class FilesRoutesUploadTest {
     }
 
     private inner class Fixture(managerOwnsOwnership: Boolean = false) : AutoCloseable {
-        val filesDir: File = tmp.newFolder("files-${Uuid.random()}")
+        private val rootDir: File = tmp.newFolder("files-${Uuid.random()}")
+        val filesDir: File get() = rootDir
         val dao = FakeDao()
         val ownership = FakeOwnershipStore()
         val scope = AppScope()
         val context = object : ContextWrapper(null) {
-            override fun getFilesDir(): File = filesDir
+            override fun getFilesDir(): File = this@Fixture.rootDir
         }
         val filesManager = FilesManager(
             context = context,

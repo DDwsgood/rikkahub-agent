@@ -48,6 +48,7 @@ class WebFileOwnershipBackupTest {
         var restoreFailuresRemaining: Int = 0,
     ) : WebFileOwnershipStore {
         var restoreCalls = 0
+        var onRestoreAttempt: (() -> Unit)? = null
 
         override suspend fun ownerOf(relativePath: String): Uuid? = owners[relativePath]
 
@@ -63,6 +64,7 @@ class WebFileOwnershipBackupTest {
 
         override suspend fun restoreFromBackup(entries: Map<String, Uuid>, filesDir: File) {
             restoreCalls += 1
+            onRestoreAttempt?.invoke()
             val merged = LinkedHashMap<String, Uuid>()
             for ((path, owner) in owners) {
                 if (File(filesDir, path).isFile) merged[path] = owner
@@ -253,6 +255,15 @@ class WebFileOwnershipBackupTest {
         val oldOwner = Uuid.random()
         val ownership = FakeOwnershipStore(linkedMapOf("upload/photo.txt" to oldOwner))
         ownership.restoreFailuresRemaining = 1
+        var observedNewStateBeforeOwnershipFailure = false
+        ownership.onRestoreAttempt = {
+            if (!observedNewStateBeforeOwnershipFailure) {
+                observedNewStateBeforeOwnershipFailure = true
+                assertEquals("new database", database.readText())
+                assertEquals("new photo", File(upload, "photo.txt").readText())
+                assertTrue(File(upload, "new.txt").isFile)
+            }
+        }
 
         suspend fun assertOldState() {
             assertEquals("old database", database.readText())
@@ -267,7 +278,7 @@ class WebFileOwnershipBackupTest {
         suspend fun stageNewArchive(name: String, botName: String, withOwnership: Boolean) {
             val entries = mutableListOf<Pair<String, ByteArray>>(
                 "settings.json" to JsonInstant.encodeToString(Settings(botName = botName)).toByteArray(),
-                "database/${SQLiteConfiguration.DATABASE_NAME}" to "new database".toByteArray(),
+                DatabaseBackup.ARCHIVE_DATABASE to "new database".toByteArray(),
                 "upload/photo.txt" to "new photo".toByteArray(),
                 "upload/new.txt" to "new file".toByteArray(),
             )
@@ -297,21 +308,31 @@ class WebFileOwnershipBackupTest {
             BackupManager.applyPendingRestore(context, JsonInstant, ownership)
         }.exceptionOrNull()
         assertTrue("expected RestoreFailedException, got $ownershipFailure", ownershipFailure is RestoreFailedException)
+        assertTrue("files/db must be installed before ownership restore runs", observedNewStateBeforeOwnershipFailure)
         assertOldState()
 
         // beforeCommit (FTS marker) failure after settings/ownership install rolls back every
         // subsystem to its previous value.
         stageNewArchive("marker-failure.zip", "New Bot 2", withOwnership = true)
+        var observedNewStateBeforeCommit = false
         val markerFailure = runCatching {
             BackupManager.applyPendingRestore(
                 context,
                 JsonInstant,
                 ownership,
-                beforeCommitHook = { throw IOException("simulated marker failure") },
+                beforeCommitHook = {
+                    observedNewStateBeforeCommit = true
+                    assertEquals("new database", database.readText())
+                    assertEquals("new photo", File(upload, "photo.txt").readText())
+                    assertTrue(File(upload, "new.txt").isFile)
+                    assertTrue("new ownership must be installed before commit", "upload/new.txt" in ownership.owners)
+                    throw IOException("simulated marker failure")
+                },
             )
         }.exceptionOrNull()
         assertTrue("expected RestoreFailedException, got $markerFailure", markerFailure is RestoreFailedException)
         assertTrue(markerFailure?.cause is IOException)
+        assertTrue("beforeCommit hook must have run after install", observedNewStateBeforeCommit)
         assertOldState()
 
         // Legacy archive without web_file_ownership.json still restores settings/files and

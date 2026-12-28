@@ -123,9 +123,12 @@ class UploadFileReferencesTest {
                 JsonPrimitive("""{"role":"user","parts":[{"type":"text","text":"nothing"}]}"""),
             )
         ).toString()
-        assertFalse(messageJsonReferencesUploadPath(json, relative, filesDir, selectedIndex = 0))
-        assertFalse(messageJsonReferencesUploadPathOutsideSelectedBranch(json, relative, filesDir, selectedIndex = 1))
-        assertTrue(messageJsonReferencesUploadPathOutsideSelectedBranch(json, relative, filesDir, selectedIndex = 0))
+        assertTrue(messageJsonReferencesUploadPath(json, relative, filesDir, selectedIndex = 0))
+        assertFalse(messageJsonReferencesUploadPath(json, relative, filesDir, selectedIndex = 1))
+        // Branch 0 references the upload while selectIndex=1 selects branch 1, so delete
+        // protection sees the unselected reference; the reverse selection does not.
+        assertTrue(messageJsonReferencesUploadPathOutsideSelectedBranch(json, relative, filesDir, selectedIndex = 1))
+        assertFalse(messageJsonReferencesUploadPathOutsideSelectedBranch(json, relative, filesDir, selectedIndex = 0))
         // Invalid selected index conservatively scans all branches for delete protection.
         assertTrue(messageJsonReferencesUploadPathOutsideSelectedBranch(json, relative, filesDir, selectedIndex = 9))
         assertTrue(messageJsonReferencesUploadPathOutsideSelectedBranch(json, relative, filesDir, selectedIndex = -1))

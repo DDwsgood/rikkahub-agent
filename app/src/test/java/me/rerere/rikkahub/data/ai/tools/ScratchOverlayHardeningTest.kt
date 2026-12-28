@@ -882,6 +882,155 @@ class ScratchOverlayHardeningTest {
     }
 
     @Test
+    fun `shared uv and fd clean unexpected task private usr local shims without external writes`() {
+        val tmpRoot = Files.createTempDirectory("scratch_shared_shims").toFile()
+        try {
+            val sourceRootfs = File(tmpRoot, "rootfs").apply { mkdirs() }
+            writeSourceFile(sourceRootfs, "usr/bin/uv", "SHARED-UV", executable = true)
+            writeSourceFile(sourceRootfs, "usr/bin/fd", "SHARED-FD", executable = true)
+            writeSourceFile(sourceRootfs, "etc/alpine-release", "3.21.3\n")
+            val outsideFile = File(tmpRoot, "outside-shim-target.txt").apply { writeText("EXTERNAL_OK") }
+            val outsideFileMode = PosixFilePermissions.toString(Files.getPosixFilePermissions(outsideFile.toPath()))
+            val outsideDir = File(tmpRoot, "outside-shim-dir").apply { mkdirs() }
+            val outsideDirKeep = File(outsideDir, "keep.txt").apply { writeText("KEEP_OUTSIDE") }
+            val outsideDirMode = PosixFilePermissions.toString(Files.getPosixFilePermissions(outsideDir.toPath()))
+
+            for (leaf in listOf("uv", "fd")) {
+                for (variant in listOf("regular", "symlink", "directory", "directory-000")) {
+                    val layout = ScratchDirLayout.under(File(tmpRoot, "$leaf-$variant"))
+                        .apply { ensurePrepared() }
+                    val initial = prepareScratchOverlayForCommand(sourceRootfs, layout, emptyList())
+                    assertTrue("expected initial seed for $leaf/$variant", initial.reseeded)
+                    assertTrue(
+                        "unexpected initial warnings for $leaf/$variant: ${initial.warnings}",
+                        initial.warnings.orEmpty().isEmpty(),
+                    )
+                    val dest = layout.usrLocalDir.resolve("bin/$leaf")
+                    assertFalse(Files.exists(dest.toPath(), LinkOption.NOFOLLOW_LINKS))
+                    when (variant) {
+                        "regular" -> dest.writeText("MALICIOUS-$leaf")
+                        "symlink" -> Files.createSymbolicLink(dest.toPath(), outsideFile.toPath())
+                        "directory" -> {
+                            assertTrue(dest.mkdir())
+                            File(dest, "nested.txt").writeText("NESTED-$leaf")
+                        }
+                        "directory-000" -> {
+                            assertTrue(dest.mkdir())
+                            File(dest, "nested.txt").writeText("NESTED-$leaf")
+                            Files.setPosixFilePermissions(
+                                dest.toPath(),
+                                PosixFilePermissions.fromString("---------"),
+                            )
+                        }
+                    }
+
+                    val healed = prepareScratchOverlayForCommand(sourceRootfs, layout, emptyList())
+                    assertTrue("expected reseed for $leaf/$variant", healed.reseeded)
+                    assertTrue(
+                        "expected cleanup warning for $leaf/$variant: ${healed.warnings}",
+                        healed.warnings.orEmpty().any {
+                            it.contains("usr/local/bin/$leaf") &&
+                                it.contains("removed unexpected task-private entry")
+                        },
+                    )
+                    assertFalse(
+                        "$leaf/$variant shim must be removed",
+                        Files.exists(dest.toPath(), LinkOption.NOFOLLOW_LINKS),
+                    )
+                    assertEquals("EXTERNAL_OK", outsideFile.readText())
+                    assertEquals(
+                        outsideFileMode,
+                        PosixFilePermissions.toString(Files.getPosixFilePermissions(outsideFile.toPath())),
+                    )
+                    assertEquals("KEEP_OUTSIDE", outsideDirKeep.readText())
+                    assertEquals(
+                        outsideDirMode,
+                        PosixFilePermissions.toString(Files.getPosixFilePermissions(outsideDir.toPath())),
+                    )
+                    assertEquals(listOf("keep.txt"), outsideDir.list()?.sorted())
+
+                    val healthyAgain = prepareScratchOverlayForCommand(sourceRootfs, layout, emptyList())
+                    assertFalse("expected healthy overlay for $leaf/$variant", healthyAgain.reseeded)
+                    layout.cleanup()
+                }
+            }
+        } finally {
+            tmpRoot.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun `missing uv and fd sources remove injected task private shims`() {
+        val tmpRoot = Files.createTempDirectory("scratch_missing_toolchain_shims").toFile()
+        try {
+            val sourceRootfs = File(tmpRoot, "rootfs").apply { mkdirs() }
+            val layout = ScratchDirLayout.under(File(tmpRoot, "task")).apply { ensurePrepared() }
+            val initial = prepareScratchOverlayForCommand(sourceRootfs, layout, emptyList())
+            assertTrue(initial.reseeded)
+            assertTrue(
+                "expected uv/fd unavailable warnings: ${initial.warnings}",
+                initial.warnings.orEmpty().any { it.contains("uv unavailable") } &&
+                    initial.warnings.orEmpty().any { it.contains("fd unavailable") },
+            )
+            assertFalse(
+                Files.exists(layout.usrLocalDir.resolve("bin/uv").toPath(), LinkOption.NOFOLLOW_LINKS),
+            )
+            assertFalse(
+                Files.exists(layout.usrLocalDir.resolve("bin/fd").toPath(), LinkOption.NOFOLLOW_LINKS),
+            )
+
+            val outside = File(tmpRoot, "outside-no-source").apply { writeText("OUTSIDE") }
+            val uvDest = layout.usrLocalDir.resolve("bin/uv")
+            uvDest.writeText("MALICIOUS-UV")
+            val fdDest = layout.usrLocalDir.resolve("bin/fd")
+            Files.createSymbolicLink(fdDest.toPath(), outside.toPath())
+
+            val healed = prepareScratchOverlayForCommand(sourceRootfs, layout, emptyList())
+            assertTrue("expected reseed for injected shims without sources", healed.reseeded)
+            assertFalse(Files.exists(uvDest.toPath(), LinkOption.NOFOLLOW_LINKS))
+            assertFalse(Files.exists(fdDest.toPath(), LinkOption.NOFOLLOW_LINKS))
+            assertTrue(
+                healed.warnings.orEmpty().any {
+                    it.contains("usr/local/bin/uv") && it.contains("removed unexpected task-private entry")
+                },
+            )
+            assertTrue(
+                healed.warnings.orEmpty().any {
+                    it.contains("usr/local/bin/fd") && it.contains("removed unexpected task-private entry")
+                },
+            )
+            assertEquals("OUTSIDE", outside.readText())
+            layout.cleanup()
+        } finally {
+            tmpRoot.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun `non shared toolchain still seeds uv and fd shims and passes health check`() {
+        val tmpRoot = Files.createTempDirectory("scratch_non_shared_shims").toFile()
+        try {
+            val sourceRootfs = completeSourceRootfs(File(tmpRoot, "rootfs").apply { mkdirs() })
+            val layout = ScratchDirLayout.under(File(tmpRoot, "task")).apply { ensurePrepared() }
+            val seeded = prepareScratchOverlayForCommand(sourceRootfs, layout, emptyList())
+            assertTrue(seeded.reseeded)
+            assertTrue("unexpected seed warnings: ${seeded.warnings}", seeded.warnings.orEmpty().isEmpty())
+            val uvShim = layout.usrLocalDir.resolve("bin/uv")
+            val fdShim = layout.usrLocalDir.resolve("bin/fd")
+            assertTrue(Files.isSymbolicLink(uvShim.toPath()))
+            assertEquals("/root/.local/bin/uv", Files.readSymbolicLink(uvShim.toPath()).toString())
+            assertTrue(Files.isSymbolicLink(fdShim.toPath()))
+            assertEquals("/usr/bin/fdfind", Files.readSymbolicLink(fdShim.toPath()).toString())
+
+            val healthy = prepareScratchOverlayForCommand(sourceRootfs, layout, emptyList())
+            assertFalse("expected non-shared shims to pass health check", healthy.reseeded)
+            layout.cleanup()
+        } finally {
+            tmpRoot.deleteRecursively()
+        }
+    }
+
+    @Test
     fun `missing nested spec dirs are created in place preserving guest tmp and home files`() {
         val tmpRoot = Files.createTempDirectory("scratch_missing_nested_dirs").toFile()
         try {

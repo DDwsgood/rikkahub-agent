@@ -265,7 +265,17 @@ internal fun prepareScratchToolchainOverlay(
     val warnings = mutableListOf<String>()
 
     val sharedUv = listOf("usr/bin/uv", "bin/uv").any { isExecutableRegularFile(sourceRootfs, it) }
-    if (!sharedUv) {
+    if (sharedUv) {
+        // Shared /usr/bin/uv takes precedence; any task-private entry at the same PATH name
+        // could be guest-planted (directory/symlink/regular file) and must be removed safely.
+        removeUnexpectedScratchUsrLocalShim(
+            layout = layout,
+            leafName = "uv",
+            label = "usr/local/bin/uv",
+            reason = "shared /usr/bin/uv is available",
+            warnings = warnings,
+        )
+    } else {
         val localUv = copyExecutableFileNoFollow(
             sourceRootfs = sourceRootfs,
             sourceRel = "usr/local/bin/uv",
@@ -305,15 +315,33 @@ internal fun prepareScratchToolchainOverlay(
                         label = "uv (/usr/local/bin/uv fallback)",
                     )
                 }
-            } else if (localUv == CopyOutcome.MISSING && homeUv == CopyOutcome.MISSING) {
-                warnings += "uv unavailable in scratch: no regular executable found in bound workspace rootfs " +
-                    "(checked /usr/bin/uv, /usr/local/bin/uv, /root/.local/bin/uv; symlinks are not followed)"
+            } else {
+                removeUnexpectedScratchUsrLocalShim(
+                    layout = layout,
+                    leafName = "uv",
+                    label = "usr/local/bin/uv",
+                    reason = "no usable task-private uv source is available",
+                    warnings = warnings,
+                )
+                if (localUv == CopyOutcome.MISSING && homeUv == CopyOutcome.MISSING) {
+                    warnings += "uv unavailable in scratch: no regular executable found in bound workspace rootfs " +
+                        "(checked /usr/bin/uv, /usr/local/bin/uv, /root/.local/bin/uv; symlinks are not followed)"
+                }
             }
         }
     }
 
     val sharedFd = listOf("usr/bin/fd", "bin/fd").any { isExecutableRegularFile(sourceRootfs, it) }
-    if (!sharedFd) {
+    if (sharedFd) {
+        // Shared /usr/bin/fd takes precedence; never leave a stale/malicious task-private fd shim.
+        removeUnexpectedScratchUsrLocalShim(
+            layout = layout,
+            leafName = "fd",
+            label = "usr/local/bin/fd",
+            reason = "shared /usr/bin/fd is available",
+            warnings = warnings,
+        )
+    } else {
         val fdfind = listOf("usr/bin/fdfind", "bin/fdfind")
             .firstOrNull { isExecutableRegularFile(sourceRootfs, it) }
         if (fdfind != null) {
@@ -325,6 +353,13 @@ internal fun prepareScratchToolchainOverlay(
                 label = "usr/local/bin/fd",
             )
         } else {
+            removeUnexpectedScratchUsrLocalShim(
+                layout = layout,
+                leafName = "fd",
+                label = "usr/local/bin/fd",
+                reason = "no usable task-private fd source is available",
+                warnings = warnings,
+            )
             warnings += "fd unavailable in scratch: no regular executable found in bound workspace rootfs " +
                 "(checked /usr/bin/fd and /usr/bin/fdfind)"
         }
@@ -612,7 +647,10 @@ private fun existingSymlinkMatches(root: File, relPath: String, target: String):
 
 private fun scratchToolchainShimsHealthy(sourceRootfs: File, layout: ScratchDirLayout): Boolean {
     val sharedUv = listOf("usr/bin/uv", "bin/uv").any { isExecutableRegularFile(sourceRootfs, it) }
-    if (!sharedUv) {
+    if (sharedUv) {
+        // Shared uv must be used; any task-private /usr/local/bin/uv entry is unexpected.
+        if (!entryAbsentNoFollow(layout.usrLocalDir, "bin/uv")) return false
+    } else {
         val localUvAttrs = usableUvSourceAttrs(sourceRootfs, "usr/local/bin/uv")
         val homeUvAttrs = usableUvSourceAttrs(sourceRootfs, "root/.local/bin/uv")
         if (localUvAttrs != null) {
@@ -640,14 +678,21 @@ private fun scratchToolchainShimsHealthy(sourceRootfs: File, layout: ScratchDirL
                 expectedSize = homeUvAttrs.size(),
             ) == ExistingExecutableDestination.VALID
             if (!symlinkOk && !fallbackFileOk) return false
+        } else if (!entryAbsentNoFollow(layout.usrLocalDir, "bin/uv")) {
+            // No usable uv source: a stale/injected task-private shim must be cleaned, not kept.
+            return false
         }
     }
     val sharedFd = listOf("usr/bin/fd", "bin/fd").any { isExecutableRegularFile(sourceRootfs, it) }
-    if (!sharedFd) {
+    if (sharedFd) {
+        if (!entryAbsentNoFollow(layout.usrLocalDir, "bin/fd")) return false
+    } else {
         val fdfind = listOf("usr/bin/fdfind", "bin/fdfind")
             .firstOrNull { isExecutableRegularFile(sourceRootfs, it) }
         if (fdfind != null) {
             if (!existingSymlinkMatches(layout.usrLocalDir, "bin/fd", "/$fdfind")) return false
+        } else if (!entryAbsentNoFollow(layout.usrLocalDir, "bin/fd")) {
+            return false
         }
     }
     return true
@@ -660,6 +705,55 @@ private fun usableUvSourceAttrs(root: File, rel: String): BasicFileAttributes? {
     if (!attrs.isRegularFile || attrs.size() <= 0L || attrs.size() > SCRATCH_UV_MAX_BYTES) return null
     if (!hasExecutablePermission(root, rel)) return null
     return attrs
+}
+
+/**
+ * Removes any existing leaf at task-private `/usr/local/bin/<leafName>` without following
+ * symlinks or modifying external targets. Used when a shared tool takes precedence or when no
+ * safe task-private shim source exists, so a guest-planted shim cannot persist across commands.
+ */
+private fun removeUnexpectedScratchUsrLocalShim(
+    layout: ScratchDirLayout,
+    leafName: String,
+    label: String,
+    reason: String,
+    warnings: MutableList<String>,
+) {
+    try {
+        WorkspaceSafeFiles.withPinnedDir(
+            root = layout.usrLocalDir,
+            dirSegments = listOf("bin"),
+            createMissing = true,
+        ) { sds, dirPath ->
+            val leaf = dirPath.fileSystem.getPath(leafName)
+            val exists = try {
+                sds.getFileAttributeView(
+                    leaf,
+                    BasicFileAttributeView::class.java,
+                    LinkOption.NOFOLLOW_LINKS,
+                ).readAttributes()
+                true
+            } catch (_: NoSuchFileException) {
+                false
+            }
+            if (!exists) return@withPinnedDir
+            WorkspaceSafeFiles.deleteEntryInPinnedDirNoFollow(
+                sds = sds,
+                dirPath = dirPath,
+                entryName = leafName,
+                displayPath = label,
+            )
+            warnings += "$label removed unexpected task-private entry ($reason)"
+        }
+    } catch (error: Throwable) {
+        warnings += "$label cleanup failed: ${error.message}"
+    }
+}
+
+private fun entryAbsentNoFollow(root: File, relPath: String): Boolean = try {
+    entryAttrsNoFollow(root, relPath) == null
+} catch (_: Throwable) {
+    false
 }
 
 private fun markerMatches(root: File, expected: String): Boolean {

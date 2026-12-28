@@ -25,11 +25,20 @@ internal inline fun logRequestBody(tag: String, name: String, body: () -> String
  * 流解析异常的消息可能内嵌原始响应片段（例如 kotlinx.serialization 的 JSON input 提示）。
  * 发布版只记录异常类型，调试构建才附带消息和堆栈。
  */
-internal fun logStreamParseFailure(tag: String, error: Throwable) {
-    if (Logging.isDebugLoggingEnabled()) {
-        Log.w(tag, "onEvent: skipping malformed chunk (${error.message})", error)
+internal fun streamParseFailureLogMessage(error: Throwable, debug: Boolean): String =
+    if (debug) {
+        "onEvent: skipping malformed chunk (${error.message})"
     } else {
-        Log.w(tag, "onEvent: skipping malformed chunk (${error.javaClass.simpleName})")
+        "onEvent: skipping malformed chunk (${error.javaClass.simpleName})"
+    }
+
+internal fun logStreamParseFailure(tag: String, error: Throwable) {
+    val debug = Logging.isDebugLoggingEnabled()
+    val message = streamParseFailureLogMessage(error, debug)
+    if (debug) {
+        Log.w(tag, message, error)
+    } else {
+        Log.w(tag, message)
     }
 }
 

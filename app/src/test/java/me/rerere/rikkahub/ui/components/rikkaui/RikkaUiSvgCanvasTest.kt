@@ -103,9 +103,9 @@ class RikkaUiSvgCanvasTest {
         assertNotNull(defs["eachGrad1"])
         assertNotNull(defs["nestedGrad"])
         assertTrue(defs["eachGrad0"]!!.isRadial)
-        assertEquals(resolveSvgColor("green", colors), defs["eachGrad0"]!!.stops[0].second)
-        assertEquals(resolveSvgColor("accent", colors), defs["eachGrad0"]!!.stops[1].second)
-        assertEquals(resolveSvgColor("yellow", colors), defs["eachGrad1"]!!.stops[0].second)
+        assertEquals(Color(0xFF22C55E), defs["eachGrad0"]!!.stops[0].second)
+        assertEquals(Color(0xFF00CCCC), defs["eachGrad0"]!!.stops[1].second)
+        assertEquals(Color(0xFFFACC15), defs["eachGrad1"]!!.stops[0].second)
 
         val bounds = Rect(0f, 0f, 20f, 10f)
         assertNotNull(resolveSvgPaintBrush("url(#ifGrad)", bounds, 1f, colors, defs))
@@ -136,8 +136,8 @@ class RikkaUiSvgCanvasTest {
         val defs = collectSvgGradients(svg.children, surface, surface.rootScope, colors)
 
         assertEquals(1, defs.size)
-        assertEquals(resolveSvgColor("red", colors), defs["dup"]!!.stops[0].second)
-        assertEquals(resolveSvgColor("green", colors), defs["dup"]!!.stops[1].second)
+        assertEquals(Color(0xFFEF4444), defs["dup"]!!.stops[0].second)
+        assertEquals(Color(0xFF22C55E), defs["dup"]!!.stops[1].second)
     }
 
     @Test

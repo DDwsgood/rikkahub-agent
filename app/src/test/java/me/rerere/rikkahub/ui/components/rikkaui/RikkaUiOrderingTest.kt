@@ -94,6 +94,30 @@ class RikkaUiOrderingTest {
         )
     }
 
+    @Test
+    fun `documented type ranks are verified against independent literal ordering`() {
+        val orderedTypes = listOf<Any?>(
+            null,
+            false,
+            0.0,
+            "",
+            emptyList<Any?>(),
+            emptyMap<String, Any?>(),
+            Any(),
+        )
+        for (i in orderedTypes.indices) {
+            for (j in i + 1 until orderedTypes.size) {
+                val forward = RikkaUiOrdering.compare(orderedTypes[i], orderedTypes[j])
+                val backward = RikkaUiOrdering.compare(orderedTypes[j], orderedTypes[i])
+                assertEquals("rank $i must sort before rank $j", -1, forward)
+                assertEquals("rank $j must sort after rank $i", 1, backward)
+            }
+        }
+        assertTrue("number ranks before string", RikkaUiOrdering.compare(10.0, "10") < 0)
+        assertTrue("string comparison stays lexical", RikkaUiOrdering.compare("10", "2") < 0)
+        assertTrue("NaN sorts after positive infinity", RikkaUiOrdering.compare(Double.POSITIVE_INFINITY, Double.NaN) < 0)
+    }
+
     private val candidateVector: List<Any?> = listOf(
         3.0, 1.0, 2.0, "2", 20.0, "2", 20.0, 1.0,
         "1", 3.0, "2", 20.0, "10", "2", 20.0, 1.0,

@@ -2,9 +2,12 @@ package me.rerere.rikkahub.data.ai.tools
 
 import androidx.compose.runtime.Composable
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.awaitCancellation
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
-import kotlinx.coroutines.withTimeoutOrNull
+import kotlinx.coroutines.test.runTest
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonPrimitive
@@ -43,6 +46,33 @@ private class FakeSearchService(
     ): Result<SearchResult> {
         if (delayMs > 0) delay(delayMs)
         return result
+    }
+    override suspend fun scrape(
+        params: kotlinx.serialization.json.JsonObject,
+        commonOptions: SearchCommonOptions,
+        serviceOptions: SearchServiceOptions,
+    ): Result<ScrapedResult> = Result.failure(UnsupportedOperationException("scrape"))
+}
+
+private class HangingSearchService : SearchService<SearchServiceOptions> {
+    override val name: String = "hanging"
+    val started = CompletableDeferred<Unit>()
+    val cancelled = CompletableDeferred<Unit>()
+    override fun parameters(options: SearchServiceOptions): InputSchema? = InputSchema.Obj(buildJsonObject { }, emptyList())
+    override fun scrapingParameters(options: SearchServiceOptions): InputSchema? = null
+    @Composable
+    override fun Description() {}
+    override suspend fun search(
+        params: kotlinx.serialization.json.JsonObject,
+        commonOptions: SearchCommonOptions,
+        serviceOptions: SearchServiceOptions,
+    ): Result<SearchResult> {
+        started.complete(Unit)
+        try {
+            awaitCancellation()
+        } finally {
+            cancelled.complete(Unit)
+        }
     }
     override suspend fun scrape(
         params: kotlinx.serialization.json.JsonObject,
@@ -209,18 +239,21 @@ class SearchToolsTest {
     }
 
     @Test
-    fun `provider failure and timeout map to distinct statuses`() = runBlocking {
+    fun `provider failure and timeout map to distinct statuses`() = runTest {
+        val nowNanos = { testScheduler.currentTime * 1_000_000L }
         val failing = createSearchToolsInternal(
             settings = Settings(),
             searchServiceOverride = FakeSearchService(result = Result.failure(IllegalStateException("down"))),
             mediaBudgetMs = 1_000,
             mediaStageTimeoutMs = 500,
             mediaVerifyTimeoutMs = 300,
+            nowNanos = nowNanos,
         ).single { it.name == "search_media" }
         val failedPayload = Json.parseToJsonElement(
             (failing.execute(buildJsonObject {
                 put("query", JsonPrimitive("bad|query"))
                 put("kind", JsonPrimitive("image"))
+                put("source", JsonPrimitive("web"))
             }).single() as UIMessagePart.Text).text,
         ).jsonObject
         assertEquals("provider_unavailable", failedPayload["status"]!!.jsonPrimitive.content)
@@ -231,17 +264,18 @@ class SearchToolsTest {
             mediaBudgetMs = 300,
             mediaStageTimeoutMs = 120,
             mediaVerifyTimeoutMs = 100,
+            nowNanos = nowNanos,
         ).single { it.name == "search_media" }
-        val started = System.nanoTime()
+        val startedAt = testScheduler.currentTime
         val timeoutPayload = Json.parseToJsonElement(
             (slow.execute(buildJsonObject {
                 put("query", JsonPrimitive("bad|query"))
                 put("kind", JsonPrimitive("image"))
+                put("source", JsonPrimitive("web"))
             }).single() as UIMessagePart.Text).text,
         ).jsonObject
-        val elapsedMs = (System.nanoTime() - started) / 1_000_000
         assertEquals("timeout", timeoutPayload["status"]!!.jsonPrimitive.content)
-        assertTrue("expected bounded timeout, took ${elapsedMs}ms", elapsedMs < 2_000)
+        assertEquals("provider timeout must fire at the 120ms stage deadline", 120L, testScheduler.currentTime - startedAt)
 
         val videoSlow = createSearchToolsInternal(
             settings = Settings(),
@@ -249,34 +283,51 @@ class SearchToolsTest {
             mediaBudgetMs = 300,
             mediaStageTimeoutMs = 120,
             mediaVerifyTimeoutMs = 100,
+            nowNanos = nowNanos,
         ).single { it.name == "search_media" }
-        val videoStarted = System.nanoTime()
+        val videoStartedAt = testScheduler.currentTime
         val videoPayload = Json.parseToJsonElement(
             (videoSlow.execute(buildJsonObject {
                 put("query", JsonPrimitive("cats"))
                 put("kind", JsonPrimitive("video"))
             }).single() as UIMessagePart.Text).text,
         ).jsonObject
-        val videoElapsed = (System.nanoTime() - videoStarted) / 1_000_000
         assertEquals("timeout", videoPayload["status"]!!.jsonPrimitive.content)
-        assertTrue("expected bounded video timeout, took ${videoElapsed}ms", videoElapsed < 2_000)
+        assertEquals("video timeout must fire at the 120ms stage deadline", 120L, testScheduler.currentTime - videoStartedAt)
     }
 
     @Test
-    fun `video search cancellation propagates instead of being swallowed`() = runBlocking {
+    fun `video search cancellation propagates to the provider and runs provider cleanup`() = runTest {
+        val service = HangingSearchService()
         val tool = createSearchToolsInternal(
             settings = Settings(),
-            searchServiceOverride = FakeSearchService(delayMs = 5_000),
+            searchServiceOverride = service,
             mediaBudgetMs = 10_000,
             mediaStageTimeoutMs = 10_000,
+            nowNanos = { testScheduler.currentTime * 1_000_000L },
         ).single { it.name == "search_media" }
-        val outcome = withTimeoutOrNull(150) {
-            tool.execute(buildJsonObject {
-                put("query", JsonPrimitive("cats"))
-                put("kind", JsonPrimitive("video"))
-            })
+        val caught = CompletableDeferred<Throwable?>()
+        val job = launch {
+            try {
+                tool.execute(buildJsonObject {
+                    put("query", JsonPrimitive("cats"))
+                    put("kind", JsonPrimitive("video"))
+                })
+                caught.complete(null)
+            } catch (t: Throwable) {
+                caught.complete(t)
+                throw t
+            }
         }
-        assertNull(outcome)
+        service.started.await()
+        assertTrue(service.started.isCompleted)
+        job.cancel()
+        job.join()
+
+        val failure = caught.await()
+        assertTrue("expected CancellationException, got $failure", failure is CancellationException)
+        assertTrue("provider coroutine must be cancelled and run its cleanup", service.cancelled.isCompleted)
+        assertTrue("execute job must end cancelled", job.isCancelled)
     }
 
     @Test

@@ -1,8 +1,16 @@
 package me.rerere.rikkahub.data.ai
 
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.awaitCancellation
+import kotlinx.coroutines.cancelAndJoin
+import kotlinx.coroutines.flow.asFlow
+import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.flow.toList
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withTimeout
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.jsonPrimitive
 import me.rerere.ai.provider.Model
@@ -12,6 +20,7 @@ import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import java.io.IOException
 import java.util.Locale
 
 class TranslationHandlerTest {
@@ -294,5 +303,91 @@ class TranslationHandlerTest {
             translateThinkingBudget = 0,
         )
         assertTrue(plan.messages.single().toText().substringAfter('|').isNotBlank())
+    }
+
+    @Test
+    fun `explicit incremental and snapshot modes do not use the auto ambiguity heuristic`() = runBlocking {
+        val chunks = listOf(
+            StreamChunk.TextDelta("t", "的"),
+            StreamChunk.TextDelta("t", "的确"),
+            StreamChunk.TextDelta("t", "的确好"),
+        )
+        val incremental = chunks.asFlow()
+            .collectTranslatedText(TranslationAccumulationMode.INCREMENTAL)
+            .toList()
+        assertEquals(listOf("的", "的的确", "的的确的确好"), incremental)
+
+        val snapshot = chunks.asFlow()
+            .collectTranslatedText(TranslationAccumulationMode.SNAPSHOT)
+            .toList()
+        assertEquals(listOf("的", "的确", "的确好"), snapshot)
+    }
+
+    @Test
+    fun `collectTranslatedText ignores empty and non text streams`() = runBlocking {
+        val updates = mutableListOf<String>()
+        val empty = emptyList<StreamChunk>().asFlow()
+            .collectTranslatedText(TranslationAccumulationMode.INCREMENTAL) { updates += it }
+            .toList()
+        assertTrue(empty.isEmpty())
+        assertTrue(updates.isEmpty())
+
+        val emitted = flowOf(
+            StreamChunk.TextStart("t"),
+            StreamChunk.ReasoningDelta("r", "hidden reasoning"),
+            StreamChunk.TextDelta("t", ""),
+            StreamChunk.TextEnd("t"),
+        ).collectTranslatedText(TranslationAccumulationMode.INCREMENTAL) { updates += it }
+            .toList()
+        assertTrue(emitted.isEmpty())
+        assertTrue(updates.isEmpty())
+    }
+
+    @Test
+    fun `collectTranslatedText preserves provider failure after prior updates`() = runBlocking {
+        val failure = IOException("stream interrupted")
+        val updates = mutableListOf<String>()
+        val caught = runCatching {
+            flow {
+                emit(StreamChunk.TextDelta("t", "你"))
+                throw failure
+            }.collectTranslatedText(snapshotMode = false) { updates += it }.toList()
+        }.exceptionOrNull()
+
+        assertTrue("expected IOException, got $caught", caught is IOException)
+        assertEquals(failure.message, caught?.message)
+        assertEquals(listOf("你"), updates)
+    }
+
+    @Test
+    fun `collectTranslatedText propagates cancellation and closes the upstream flow`() = runBlocking {
+        val firstUpdate = CompletableDeferred<Unit>()
+        val updates = mutableListOf<String>()
+        var caughtCancellation = false
+        var upstreamClosed = false
+        val job = launch {
+            try {
+                flow {
+                    try {
+                        emit(StreamChunk.TextDelta("t", "你"))
+                        awaitCancellation()
+                    } finally {
+                        upstreamClosed = true
+                    }
+                }.collectTranslatedText(snapshotMode = false) {
+                    updates += it
+                    firstUpdate.complete(Unit)
+                }.toList()
+            } catch (e: CancellationException) {
+                caughtCancellation = true
+                throw e
+            }
+        }
+        withTimeout(3_000) { firstUpdate.await() }
+        job.cancelAndJoin()
+
+        assertTrue("cancellation must propagate", caughtCancellation)
+        assertTrue("upstream flow must be closed", upstreamClosed)
+        assertEquals(listOf("你"), updates)
     }
 }

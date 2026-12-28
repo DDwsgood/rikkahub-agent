@@ -13,6 +13,7 @@ import okhttp3.Response
 import okhttp3.ResponseBody.Companion.toResponseBody
 import okhttp3.HttpUrl.Companion.toHttpUrl
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotSame
 import org.junit.Assert.assertTrue
 import org.junit.Assert.fail
@@ -53,20 +54,21 @@ class GuardedImageNetworkTest {
             "https://example.org/next",
             GuardedImageNetwork.redirectTarget(http, "https://example.org/next").toString(),
         )
-        for ((from, location) in listOf(
-            https to "http://example.org/downgrade",
-            https to "https://127.0.0.1/internal.png",
-            http to "http://127.0.0.1/internal.png",
-            http to "http://localhost/internal.png",
-            http to "https://user:pass@example.org/x.png",
-        )) {
-            try {
-                GuardedImageNetwork.redirectTarget(from, location)
-                fail("expected redirect rejection for $location")
-            } catch (_: IOException) {
-                // expected
-            }
+        assertRedirectRejected(https, "http://example.org/downgrade", "blocked_protocol_downgrade: example.org")
+        assertRedirectRejected(https, "https://127.0.0.1/internal.png", "blocked_image_redirect")
+        assertRedirectRejected(http, "http://127.0.0.1/internal.png", "blocked_image_redirect")
+        assertRedirectRejected(http, "http://localhost/internal.png", "blocked_image_redirect")
+        assertRedirectRejected(http, "https://user:pass@example.org/x.png", "blocked_image_redirect")
+    }
+
+    private fun assertRedirectRejected(from: okhttp3.HttpUrl, location: String, expectedMessage: String) {
+        val error = try {
+            GuardedImageNetwork.redirectTarget(from, location)
+            fail("expected redirect rejection for $location")
+        } catch (e: IOException) {
+            e
         }
+        assertEquals(expectedMessage, error.message)
     }
 
     @Test
@@ -115,14 +117,30 @@ class GuardedImageNetworkTest {
                     .body("".toResponseBody())
                     .build()
             }.build()
-            try {
-                GuardedImageNetwork.downloadToFile(
-                    "https://example.com/a.png", File(dir, "redirect.img"), client = redirectPrivate,
-                )
-                fail("expected redirect rejection")
-            } catch (_: IOException) {
-                // expected
-            }
+            assertDownloadRejected(
+                "https://example.com/a.png",
+                File(dir, "redirect.img"),
+                redirectPrivate,
+                expectedMessage = "blocked_image_redirect",
+            )
+
+            // HTTPS -> HTTP redirect downgrade is rejected before writing.
+            val redirectDowngrade = OkHttpClient.Builder().addInterceptor { chain ->
+                Response.Builder()
+                    .request(chain.request())
+                    .protocol(Protocol.HTTP_1_1)
+                    .code(302)
+                    .message("Found")
+                    .header("Location", "http://example.com/downgrade.png")
+                    .body("".toResponseBody())
+                    .build()
+            }.build()
+            assertDownloadRejected(
+                "https://example.com/a.png",
+                File(dir, "downgrade.img"),
+                redirectDowngrade,
+                expectedMessage = "blocked_protocol_downgrade: example.com",
+            )
 
             // HTTP failure must throw instead of silently succeeding.
             val notFound = OkHttpClient.Builder().addInterceptor { chain ->
@@ -134,14 +152,12 @@ class GuardedImageNetworkTest {
                     .body("".toResponseBody())
                     .build()
             }.build()
-            try {
-                GuardedImageNetwork.downloadToFile(
-                    "https://example.com/a.png", File(dir, "missing.img"), client = notFound,
-                )
-                fail("expected HTTP failure")
-            } catch (_: IOException) {
-                // expected
-            }
+            assertDownloadRejected(
+                "https://example.com/a.png",
+                File(dir, "missing.img"),
+                notFound,
+                expectedMessage = "HTTP 404",
+            )
 
             // HTML response is rejected.
             val html = OkHttpClient.Builder().addInterceptor { chain ->
@@ -153,36 +169,48 @@ class GuardedImageNetworkTest {
                     .body("<html>nope</html>".toResponseBody("text/html".toMediaType()))
                     .build()
             }.build()
-            try {
-                GuardedImageNetwork.downloadToFile(
-                    "https://example.com/a.png", File(dir, "html.img"), client = html,
-                )
-                fail("expected content-type rejection")
-            } catch (_: IOException) {
-                // expected
-            }
+            assertDownloadRejected(
+                "https://example.com/a.png",
+                File(dir, "html.img"),
+                html,
+                expectedMessage = "unexpected_content_type: text/html",
+            )
 
             // Oversized response is rejected.
-            try {
-                GuardedImageNetwork.downloadToFile(
-                    "https://example.com/a.png", File(dir, "big.img"), maxBytes = 4, client = pngClient,
-                )
-                fail("expected size rejection")
-            } catch (_: IOException) {
-                // expected
-            }
+            assertDownloadRejected(
+                "https://example.com/a.png",
+                File(dir, "big.img"),
+                pngClient,
+                expectedMessage = "image_too_large",
+                maxBytes = 4,
+            )
 
             // Private literal source itself is rejected before any call.
-            try {
-                GuardedImageNetwork.downloadToFile(
-                    "http://127.0.0.1/a.png", File(dir, "private.img"), client = pngClient,
-                )
-                fail("expected private source rejection")
-            } catch (_: IOException) {
-                // expected
-            }
+            assertDownloadRejected(
+                "http://127.0.0.1/a.png",
+                File(dir, "private.img"),
+                pngClient,
+                expectedMessage = "blocked_image_url",
+            )
         } finally {
             dir.deleteRecursively()
         }
+    }
+
+    private suspend fun assertDownloadRejected(
+        url: String,
+        target: File,
+        client: OkHttpClient,
+        expectedMessage: String,
+        maxBytes: Long = GuardedImageNetwork.MAX_SAVE_BYTES,
+    ) {
+        val error = try {
+            GuardedImageNetwork.downloadToFile(url, target, maxBytes = maxBytes, client = client)
+            fail("expected download rejection for ${target.name}")
+        } catch (e: IOException) {
+            e
+        }
+        assertEquals(expectedMessage, error.message)
+        assertFalse("rejected download must not create ${target.name}", target.exists())
     }
 }

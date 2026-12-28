@@ -208,6 +208,7 @@ internal fun createSearchToolsInternal(
     mediaBudgetMs: Long = MEDIA_SEARCH_BUDGET_MS,
     mediaStageTimeoutMs: Long = MEDIA_STAGE_TIMEOUT_MS,
     mediaVerifyTimeoutMs: Long = MEDIA_VERIFY_TIMEOUT_MS,
+    nowNanos: () -> Long = { System.nanoTime() },
 ): Set<Tool> {
     val defaultOptions = settings.searchServices.getOrElse(
         index = settings.searchServiceSelected,
@@ -416,8 +417,8 @@ internal fun createSearchToolsInternal(
                         return@execute listOf(UIMessagePart.Text(payload.toString()))
                     }
 
-                    val deadlineNanos = System.nanoTime() + mediaBudgetMs * 1_000_000L
-                    fun remainingMs(): Long = ((deadlineNanos - System.nanoTime()) / 1_000_000L).coerceAtLeast(0L)
+                    val deadlineNanos = nowNanos() + mediaBudgetMs * 1_000_000L
+                    fun remainingMs(): Long = ((deadlineNanos - nowNanos()) / 1_000_000L).coerceAtLeast(0L)
                     suspend fun <T> withinStage(block: suspend () -> T): StageOutcome<T> {
                         val remaining = remainingMs()
                         if (remaining <= 0L) return StageOutcome.Timeout

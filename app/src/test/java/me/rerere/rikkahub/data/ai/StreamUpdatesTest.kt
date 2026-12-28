@@ -18,19 +18,39 @@ import java.util.concurrent.atomic.AtomicLong
 
 class StreamUpdatesTest {
     @Test
-    fun `fast stream merges in order and emits first tick and tail from the collecting flow`() = runBlocking {
+    fun `fast stream coalesces same-tick chunks and emits first chunk and complete tail`() = runBlocking {
         val chunks = List(2400) { StreamChunk.TextDelta("answer", "$it,") }
         val text = StringBuilder()
-        var clock = 0L
         val snapshots = flow {
             chunks.asFlow().collectStreamUpdates(merge = {
                 text.append((it as StreamChunk.TextDelta).text)
-                clock++
-            }, nowMs = { clock }) { emit(text.toString()) }
+            }, nowMs = { 0L }) { emit(text.toString()) }
         }.toList()
         assertEquals("0,", snapshots.first())
         assertEquals(chunks.joinToString("") { it.text }, snapshots.last())
-        assertEquals(49, snapshots.size)
+        assertEquals(listOf("0,", chunks.joinToString("") { it.text }), snapshots)
+    }
+
+    @Test
+    fun `fake clock flushes on deadline boundary and coalesces within the window`() = runBlocking {
+        val chunks = List(5) { StreamChunk.TextDelta("answer", "$it,") }
+        val text = StringBuilder()
+        val clock = AtomicLong(0L)
+        val snapshots = flow {
+            chunks.asFlow().collectStreamUpdates(
+                merge = {
+                    text.append((it as StreamChunk.TextDelta).text)
+                    clock.addAndGet(25L)
+                },
+                nowMs = { clock.get() },
+            ) { emit(text.toString()) }
+        }.toList()
+
+        // Merges land at 25/50/75/100/125ms; the 50ms deadline flushes on chunk 3 and 5.
+        assertEquals(
+            listOf("0,", "0,1,2,", "0,1,2,3,4,"),
+            snapshots,
+        )
     }
 
     @Test
@@ -120,9 +140,12 @@ class StreamUpdatesTest {
         ) {}
 
         assertEquals(chunks, applied)
+        assertEquals(chunks.first().text, snapshots.first())
         assertEquals(chunks.joinToString("") { it.text }, snapshots.last())
         assertEquals(2400, batchSizes.sum())
-        assertTrue("expected frame batching, got ${batchSizes.size} calls", batchSizes.size < chunks.size)
+        assertTrue("every batch must be non-empty: $batchSizes", batchSizes.all { it > 0 })
+        assertTrue("expected frame batching, got ${batchSizes.size} calls", batchSizes.size <= 4)
+        assertTrue("bounded snapshot count, got ${snapshots.size}", snapshots.size <= 4)
     }
 
     @Test

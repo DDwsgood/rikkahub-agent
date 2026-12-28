@@ -158,6 +158,9 @@ internal suspend fun TelegramBotService.cancelStaleApprovalKeyboards(chatId: Lon
 }
 
 internal suspend fun TelegramBotService.handleResetCommand(chatId: Long) {
+    // Invalidate in-flight clarify/approval callbacks for this chat before tearing down the
+    // old turn/mapping so a suspended callback cannot send orphan prompts or resume it.
+    bumpAuthEpoch(chatId)
     // Cancel any in-flight generation for the OLD conversation before unmapping it.
     // Use the owned-turn path so an approval-resumed generation on shared MAIN_BOT is
     // stopped too, while an unrelated phone turn on the same conversation stays untouched.
@@ -226,6 +229,7 @@ internal fun buildTelegramStopCommandReply(
 }
 
 internal suspend fun TelegramBotService.handleStopCommand(chatId: Long) {
+    bumpAuthEpoch(chatId)
     val mapping = chatRepo.getByChatId(chatId)
     if (mapping == null) {
         try { client.sendMessage(chatId, "🛑 Nothing to stop — no active conversation in this chat.") } catch (_: Throwable) {}
@@ -573,6 +577,7 @@ internal suspend fun TelegramBotService.hasInFlightApprovedTool(chatId: Long): B
  * answer the new question instead, so we cancel without noise.
  */
 internal suspend fun TelegramBotService.autoCancelStuckTurn(chatId: Long) {
+    bumpAuthEpoch(chatId)
     val mapping = chatRepo.getByChatId(chatId) ?: return
     val mappedConvId = runCatching { Uuid.parse(mapping.conversationId) }.getOrNull() ?: return
     val convId = ownedTurnConversationByChat.remove(chatId) ?: mappedConvId

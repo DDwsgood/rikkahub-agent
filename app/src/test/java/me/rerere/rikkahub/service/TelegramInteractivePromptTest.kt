@@ -381,6 +381,212 @@ class TelegramInteractivePromptTest {
     }
 
     @Test
+    fun `multi option clarify plus plain text abandons prompt and asks resend`() {
+        val pending = java.util.concurrent.ConcurrentHashMap<String, ClarifyPending>()
+        val entry = ClarifyPending(
+            chatId = 101L,
+            convId = kotlin.uuid.Uuid.random(),
+            toolCallId = "call-multi",
+            questions = listOf(ClarifyQuestion("q0", "Pick", listOf("A", "B"))),
+        )
+        pending[entry.toolCallId] = entry
+        assertEquals(
+            TelegramIncomingClarifyAction.AbandonPendingClarify,
+            decideTelegramIncomingClarifyAction(101L, "hello new topic", pending),
+        )
+        assertEquals(
+            TelegramIncomingClarifyAction.ContinueNewTurn,
+            decideTelegramIncomingClarifyAction(202L, "hello", pending),
+        )
+        entry.awaitingText = true
+        assertEquals(
+            TelegramIncomingClarifyAction.ResolveTextAnswer,
+            decideTelegramIncomingClarifyAction(101L, "my answer", pending),
+        )
+        assertEquals(
+            TelegramIncomingClarifyAction.AbandonPendingClarify,
+            decideTelegramIncomingClarifyAction(101L, "   ", pending),
+        )
+        assertTrue(CLARIFY_ABANDONED_BY_NEW_MESSAGE_TEXT.contains("resend"))
+    }
+
+    @Test
+    fun `new message abandons multi option clarify by stopping owned turn before clearing`() = runBlocking {
+        val pending = java.util.concurrent.ConcurrentHashMap<String, ClarifyPending>()
+        val entry = ClarifyPending(
+            chatId = 101L,
+            convId = kotlin.uuid.Uuid.random(),
+            toolCallId = "call-abandon-flow",
+            questions = listOf(ClarifyQuestion("q0", "Pick", listOf("A", "B"))),
+        )
+        pending[entry.toolCallId] = entry
+        val events = mutableListOf<String>()
+        val handled = stopAndClearAbandonedClarify(
+            chatId = 101L,
+            pending = pending,
+            conversationId = entry.convId,
+            stopOwnedTurn = { chat, conv ->
+                events += "stop:$chat:$conv"
+                true
+            },
+            cancelTurnJob = { events += "cancel" },
+            clearClarify = {
+                events += "clear"
+                pending.remove(entry.toolCallId, entry)
+            },
+        )
+        assertTrue(handled)
+        assertEquals(
+            listOf("stop:101:${entry.convId}", "cancel", "clear"),
+            events,
+        )
+        assertTrue(pending.isEmpty())
+
+        assertFalse(
+            stopAndClearAbandonedClarify(
+                chatId = 202L,
+                pending = pending,
+                conversationId = entry.convId,
+                stopOwnedTurn = { _, _ ->
+                    events += "unexpected-stop"
+                    true
+                },
+                cancelTurnJob = { events += "unexpected-cancel" },
+                clearClarify = { events += "unexpected-clear" },
+            ),
+        )
+        assertEquals(3, events.size)
+
+        // If share MAIN_BOT belongs to the phone, stopOwnedTurn returns false; the Telegram
+        // handler/clarify prompt are still cleaned without touching the phone turn.
+        val phoneProtected = ClarifyPending(
+            chatId = 303L,
+            convId = kotlin.uuid.Uuid.random(),
+            toolCallId = "call-abandon-phone",
+            questions = listOf(ClarifyQuestion("q0", "Pick", listOf("A"))),
+        )
+        pending[phoneProtected.toolCallId] = phoneProtected
+        val phoneEvents = mutableListOf<String>()
+        assertTrue(
+            stopAndClearAbandonedClarify(
+                chatId = 303L,
+                pending = pending,
+                conversationId = phoneProtected.convId,
+                stopOwnedTurn = { _, _ ->
+                    phoneEvents += "stop-denied"
+                    false
+                },
+                cancelTurnJob = { phoneEvents += "cancel" },
+                clearClarify = {
+                    phoneEvents += "clear"
+                    pending.remove(phoneProtected.toolCallId, phoneProtected)
+                },
+            ),
+        )
+        assertEquals(listOf("stop-denied", "cancel", "clear"), phoneEvents)
+        assertTrue(pending.isEmpty())
+    }
+
+    @Test
+    fun `clarify pending cancellation decision protects phone turns and shutdown`() {
+        assertTrue(
+            shouldCancelClarifyPendingTool(
+                cancelPendingTools = true,
+                shuttingDown = false,
+                isPending = true,
+            ),
+        )
+        assertFalse(
+            shouldCancelClarifyPendingTool(
+                cancelPendingTools = false,
+                shuttingDown = false,
+                isPending = true,
+            ),
+        )
+        assertFalse(
+            shouldCancelClarifyPendingTool(
+                cancelPendingTools = true,
+                shuttingDown = true,
+                isPending = true,
+            ),
+        )
+        assertFalse(
+            shouldCancelClarifyPendingTool(
+                cancelPendingTools = true,
+                shuttingDown = false,
+                isPending = false,
+            ),
+        )
+    }
+
+    @Test
+    fun `clarify callback revalidation rejects stale entry after new command`() = runBlocking {
+        val pending = java.util.concurrent.ConcurrentHashMap<String, ClarifyPending>()
+        val convId = kotlin.uuid.Uuid.random()
+        val entry = ClarifyPending(
+            chatId = 101L,
+            convId = convId,
+            toolCallId = "call-race",
+            questions = listOf(ClarifyQuestion("q0", "Pick", listOf("A"))),
+        )
+        pending[entry.toolCallId] = entry
+        val convText = convId.toString()
+        assertTrue(isClarifyEntryStillCurrent(entry, pending, 101L, convText, resumeAllowed = true))
+        assertFalse(
+            "other chat must fail",
+            isClarifyEntryStillCurrent(entry, pending, 202L, convText, resumeAllowed = true),
+        )
+        assertFalse(
+            "changed mapping must fail",
+            isClarifyEntryStillCurrent(entry, pending, 101L, null, resumeAllowed = true),
+        )
+        assertFalse(
+            "epoch bump must fail",
+            isClarifyEntryStillCurrent(entry, pending, 101L, convText, resumeAllowed = false),
+        )
+
+        val replacement = ClarifyPending(101L, convId, entry.toolCallId, entry.questions)
+        pending[entry.toolCallId] = replacement
+        assertFalse(
+            "different entry object for same id must fail",
+            isClarifyEntryStillCurrent(entry, pending, 101L, convText, resumeAllowed = true),
+        )
+
+        // Simulate /new clearing the entry, deleting the mapping and bumping the epoch while the
+        // callback was suspended after sending: the orphan prompt must be deleted, not kept.
+        pending.remove(entry.toolCallId)
+        val deleted = mutableListOf<Long>()
+        var delivered = false
+        var awaiting: Boolean? = null
+        val accepted = handleTelegramClarifyQuestionDelivery(
+            delivery = TelegramPromptDelivery.Delivered(901L),
+            authorized = {
+                isClarifyEntryStillCurrent(entry, pending, 101L, null, resumeAllowed = false)
+            },
+            deleteOrphanMessage = { deleted += it },
+            onDelivered = { delivered = true },
+            onFailed = {},
+        )
+        assertFalse(accepted)
+        assertFalse(delivered)
+        assertEquals(listOf(901L), deleted)
+
+        val awaitingText = applyTelegramClarifyTextPromptResult(
+            delivery = TelegramPromptDelivery.Delivered(902L),
+            authorized = { isClarifyEntryStillCurrent(entry, pending, 101L, null, false) },
+            deleteMessage = { deleted += it },
+            setAwaitingText = { awaiting = it },
+            removePending = { pending.remove(entry.toolCallId, entry) },
+            cleanupToken = {},
+            notifyUser = {},
+            cancelPendingTool = {},
+        )
+        assertFalse(awaitingText)
+        assertTrue("awaitingText must be rolled back", awaiting == false)
+        assertEquals(listOf(901L, 902L), deleted)
+    }
+
+    @Test
     fun `clear clarify for chat cleans token cancels pending ask_user and edits keyboard`() = runBlocking {
         val pending = java.util.concurrent.ConcurrentHashMap<String, ClarifyPending>()
         val entry = ClarifyPending(

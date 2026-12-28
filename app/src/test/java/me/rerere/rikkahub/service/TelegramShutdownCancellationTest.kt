@@ -375,6 +375,42 @@ class TelegramShutdownCancellationTest {
     }
 
     @Test
+    fun `interrupted handler cleanup stops owned turn without active job and skips when not interrupted`() = runBlocking {
+        val chatId = 101L
+        val convId = Uuid.random()
+        val calls = mutableListOf<Pair<Long, Uuid>>()
+        assertFalse(
+            stopOwnedTelegramTurnOnHandlerInterrupt(
+                interrupted = false,
+                chatId = chatId,
+                conversationId = convId,
+            ) { chat, conv ->
+                calls += chat to conv
+                true
+            },
+        )
+        assertTrue("not-interrupted handler must not stop", calls.isEmpty())
+        assertTrue(
+            stopOwnedTelegramTurnOnHandlerInterrupt(
+                interrupted = true,
+                chatId = chatId,
+                conversationId = convId,
+            ) { chat, conv ->
+                calls += chat to conv
+                true
+            },
+        )
+        assertEquals(listOf(chatId to convId), calls)
+        assertFalse(
+            stopOwnedTelegramTurnOnHandlerInterrupt(
+                interrupted = true,
+                chatId = chatId,
+                conversationId = convId,
+            ) { _, _ -> false },
+        )
+    }
+
+    @Test
     fun `callback resume guard rejects shutdown or auth epoch change`() {
         assertTrue(isTelegramCallbackResumeAllowed(shuttingDown = false, entryEpoch = 3L, currentEpoch = 3L))
         assertFalse(isTelegramCallbackResumeAllowed(shuttingDown = true, entryEpoch = 3L, currentEpoch = 3L))

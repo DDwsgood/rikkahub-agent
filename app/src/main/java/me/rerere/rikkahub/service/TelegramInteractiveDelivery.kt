@@ -13,6 +13,50 @@ internal const val APPROVAL_PROMPT_DELIVERY_FAILED_TEXT: String =
 internal const val CLARIFY_PROMPT_DELIVERY_FAILED_TEXT: String =
     "⚠️ Could not show the question prompt in Telegram. The request was cancelled — please ask again or send /new."
 
+internal const val CLARIFY_ABANDONED_BY_NEW_MESSAGE_TEXT: String =
+    "⚠️ The previous question was cancelled. Please resend your message."
+
+internal enum class TelegramIncomingClarifyAction {
+    ContinueNewTurn,
+    ResolveTextAnswer,
+    AbandonPendingClarify,
+}
+
+/** Decides how an inbound non-command message interacts with a pending clarify prompt. */
+internal fun decideTelegramIncomingClarifyAction(
+    chatId: Long,
+    text: String,
+    pending: Map<String, ClarifyPending>,
+): TelegramIncomingClarifyAction {
+    val chatEntries = pending.values.filter { it.chatId == chatId }
+    if (chatEntries.isEmpty()) return TelegramIncomingClarifyAction.ContinueNewTurn
+    if (text.isNotBlank() && chatEntries.any { it.awaitingText }) {
+        return TelegramIncomingClarifyAction.ResolveTextAnswer
+    }
+    return TelegramIncomingClarifyAction.AbandonPendingClarify
+}
+
+/** Only an owned, still-pending ask_user tool may be cancelled when a clarify is abandoned; a
+ * phone-owned shared turn or shutdown cleanup must not create a new resume job. */
+internal fun shouldCancelClarifyPendingTool(
+    cancelPendingTools: Boolean,
+    shuttingDown: Boolean,
+    isPending: Boolean,
+): Boolean = cancelPendingTools && !shuttingDown && isPending
+
+/** Revalidation used after clarify callback/text suspends so `/new` (entry removal, mapping
+ * deletion, epoch bump) cannot let a stale callback send orphan prompts or resume generation. */
+internal fun isClarifyEntryStillCurrent(
+    entry: ClarifyPending,
+    pending: Map<String, ClarifyPending>,
+    callbackChatId: Long,
+    mappingConversationId: String?,
+    resumeAllowed: Boolean,
+): Boolean = resumeAllowed &&
+    entry.chatId == callbackChatId &&
+    pending[entry.toolCallId] === entry &&
+    mappingConversationId == entry.convId.toString()
+
 internal sealed interface TelegramPromptDelivery {
     data class Delivered(val messageId: Long) : TelegramPromptDelivery
     data class Failed(val error: Throwable?) : TelegramPromptDelivery

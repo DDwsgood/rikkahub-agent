@@ -87,4 +87,16 @@ class WorkspacePathGuardTest {
         assertNull(WorkspacePathGuard.checkRestrictedShellCommand("cat /proc/uptime"))
         assertNull(WorkspacePathGuard.checkRestrictedShellCommand("curl -s https://example.test/v1/health"))
     }
+
+    @Test
+    fun `restricted shell guard normalizes dot-dot segments with a POSIX stack before matching`() {
+        assertNotNull(WorkspacePathGuard.checkRestrictedShellCommand("cat /proc/self/../self/root/x"))
+        assertNotNull(WorkspacePathGuard.checkRestrictedShellCommand("cat /proc/self/fd/../fd/3"))
+        assertNotNull(WorkspacePathGuard.checkRestrictedShellCommand("cat /proc/thread-self/../root"))
+        assertNotNull(WorkspacePathGuard.checkRestrictedShellCommand("cat /proc//thread-self//../root"))
+        assertNotNull(WorkspacePathGuard.checkRestrictedShellCommand("cat /dev/fd/../fd/1"))
+        assertNotNull(WorkspacePathGuard.checkRestrictedShellCommand("cat /proc/self/./../self/root/x"))
+        assertNull(WorkspacePathGuard.checkRestrictedShellCommand("cat /proc/uptime"))
+        assertNull(WorkspacePathGuard.checkRestrictedShellCommand("cat /dev/null"))
+    }
 }

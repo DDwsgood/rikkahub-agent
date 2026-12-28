@@ -107,6 +107,7 @@ class ProotTempMountTest {
         extraMounts.forEach(::addMount)
         val restricted = context.copy(
             mountWorkspace = false,
+            skipRootfsPatch = true,
             bindMounts = mountsByTarget.values.toList(),
             allowedSourceRoot = tempFolder.root,
         )
@@ -748,6 +749,7 @@ class ProotTempMountTest {
         val denyDir = tempFolder.newFolder("deny-missing-execute")
         val restricted = context.copy(
             mountWorkspace = false,
+            skipRootfsPatch = true,
             guestTempDirOverride = taskTmp,
             bindMounts = listOf(
                 WorkspaceBindMount(

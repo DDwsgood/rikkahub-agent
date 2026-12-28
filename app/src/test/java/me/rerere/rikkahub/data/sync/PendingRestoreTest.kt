@@ -2,6 +2,7 @@ package me.rerere.rikkahub.data.sync
 
 import kotlinx.coroutines.runBlocking
 import kotlinx.serialization.SerializationException
+import me.rerere.rikkahub.data.files.WEB_FILE_OWNERSHIP_ARCHIVE_ENTRY
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertThrows
@@ -232,6 +233,32 @@ class PendingRestoreTest {
         assertEquals("old database", database().readText())
         assertEquals("old wal", File(database().path + "-wal").readText())
         assertEquals("font", File(temporary.root, "files/fonts/custom.ttf").readText())
+    }
+
+    @Test fun ownershipCallbackRunsAfterFilesInstallAndRollsBackOnFailure() = runBlocking {
+        write(File(temporary.root, "files/upload/photo"), "old photo")
+        val restore = restore()
+        val staging = restore.createStagingDirectory()
+        write(File(staging, "payload/files/upload/photo"), "new photo")
+        PendingRestore.writeDurably(
+            File(staging, WEB_FILE_OWNERSHIP_ARCHIVE_ENTRY),
+            """{"version":1,"owners":{}}""",
+        )
+        restore.publish(staging)
+        var observedContent: String? = null
+        try {
+            restore().applyWithOwnership(
+                restoreOwnership = { ownershipJson ->
+                    observedContent = File(temporary.root, "files/upload/photo").readText()
+                    assertTrue(ownershipJson.contains("\"owners\""))
+                    throw IOException("prefs commit failed")
+                }
+            ) { error("Settings must not be applied after ownership failure") }
+            error("Expected failure")
+        } catch (_: RestoreFailedException) {
+            assertEquals("ownership callback must run after files are installed", "new photo", observedContent)
+            assertEquals("failed ownership restore must roll back installed files", "old photo", File(temporary.root, "files/upload/photo").readText())
+        }
     }
 
     @Test fun staleFailedRestoreIsolationDirsAreCleanedWhileRecentEvidenceAndPendingSurvive() = runBlocking {

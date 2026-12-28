@@ -1,14 +1,18 @@
 package me.rerere.rikkahub.web.routes
 
 import kotlinx.coroutines.runBlocking
+import me.rerere.rikkahub.data.bot.ArtifactType
 import me.rerere.rikkahub.data.bot.ModelTier
 import me.rerere.rikkahub.data.bot.SessionKind
+import me.rerere.rikkahub.data.bot.TaskArtifact
 import me.rerere.rikkahub.data.bot.TaskPresentationMode
 import me.rerere.rikkahub.data.bot.TaskSession
 import me.rerere.rikkahub.data.bot.TaskSessionStatus
 import me.rerere.rikkahub.data.bot.TaskTriggerSource
+import me.rerere.rikkahub.web.NotFoundException
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertSame
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import kotlin.uuid.Uuid
@@ -86,5 +90,27 @@ class WebTaskVisibilityTest {
 
         assertEquals(listOf(visibleId), result.map { it.conversationId })
         assertEquals(listOf(hiddenParent, visibleParent), queried)
+    }
+
+    @Test
+    fun `artifact ownership helper accepts only artifacts belonging to the visible task`() {
+        val taskId = Uuid.random()
+        val otherTaskId = Uuid.random()
+        val visibleTask = task(parentId = Uuid.random(), id = taskId)
+        val artifact = TaskArtifact(
+            id = "artifact-1",
+            taskConversationId = taskId,
+            type = ArtifactType.TEXT,
+            title = "Report",
+            description = "",
+            createdAtMs = 1,
+        )
+
+        assertSame(artifact, requireArtifactBelongsToTask(visibleTask, artifact))
+        val error = runCatching {
+            requireArtifactBelongsToTask(visibleTask, artifact.copy(taskConversationId = otherTaskId))
+        }.exceptionOrNull()
+        assertTrue(error is NotFoundException)
+        assertEquals("Task artifact not found", error?.message)
     }
 }

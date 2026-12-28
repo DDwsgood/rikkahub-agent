@@ -16,10 +16,18 @@ import me.rerere.rikkahub.data.db.AppDatabase
 import me.rerere.rikkahub.data.db.AppDatabaseFactory
 import me.rerere.rikkahub.data.db.fts.MessageFtsManager
 import me.rerere.rikkahub.data.db.fts.SearchIndexMaintenance
+import me.rerere.rikkahub.data.files.FilesManager
+import me.rerere.rikkahub.data.files.SharedPrefsWebFileOwnershipStore
+import me.rerere.rikkahub.data.files.WEB_FILE_OWNERSHIP_ARCHIVE_ENTRY
+import me.rerere.rikkahub.data.files.saveUploadFromBytes
+import me.rerere.rikkahub.data.repository.FilesRepository
 import me.rerere.rikkahub.utils.JsonInstant
+import kotlin.uuid.Uuid
 import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Before
 import org.junit.Test
@@ -41,6 +49,7 @@ class BackupManagerTest {
     @Before fun setUp() {
         val app = InstrumentationRegistry.getInstrumentation().targetContext
         app.getSharedPreferences("fts_index_recovery", Context.MODE_PRIVATE).edit().clear().commit()
+        app.getSharedPreferences("web_file_ownership", Context.MODE_PRIVATE).edit().clear().commit()
         directory = Files.createTempDirectory(app.cacheDir.toPath(), "backup-manager-test-").toFile()
         context = object : ContextWrapper(app) {
             override fun getApplicationContext(): Context = this
@@ -61,6 +70,8 @@ class BackupManagerTest {
         directory.deleteRecursively()
         InstrumentationRegistry.getInstrumentation().targetContext
             .getSharedPreferences("fts_index_recovery", Context.MODE_PRIVATE).edit().clear().commit()
+        InstrumentationRegistry.getInstrumentation().targetContext
+            .getSharedPreferences("web_file_ownership", Context.MODE_PRIVATE).edit().clear().commit()
     }
 
     @Test fun restoreUpstreamBackupWithoutFtsRebuildsSearchIndex() = runBlocking {
@@ -333,6 +344,69 @@ class BackupManagerTest {
             cacheBefore,
             context.cacheDir.listFiles()?.map { it.name }?.toSet().orEmpty(),
         )
+    }
+
+    @Test fun webFileOwnershipSurvivesBackupRestoreAndStaleEntriesArePruned() = runBlocking {
+        val app = InstrumentationRegistry.getInstrumentation().targetContext
+        val store = SharedPrefsWebFileOwnershipStore(context)
+        val upload = File(context.filesDir, "upload").apply { mkdirs() }
+        val owned = File(upload, "owned.png").apply { writeText("owned") }
+        val owner = Uuid.random()
+        store.claim("upload/owned.png", owner)
+        store.claim("upload/missing.png", Uuid.random())
+
+        val archive = manager.createBackup(
+            includeDatabase = false,
+            includeFiles = true,
+            includeSettings = false,
+        )
+        ZipFile(archive).use { zip ->
+            assertNotNull(zip.getEntry("upload/owned.png"))
+            assertNotNull(zip.getEntry(WEB_FILE_OWNERSHIP_ARCHIVE_ENTRY))
+        }
+
+        owned.delete()
+        app.getSharedPreferences("web_file_ownership", Context.MODE_PRIVATE).edit().clear().commit()
+        assertNull(store.ownerOf("upload/owned.png"))
+
+        manager.stageRestore(
+            archive = archive,
+            includeDatabase = false,
+            includeFiles = true,
+            includeSettings = false,
+        )
+        assertTrue(BackupManager.applyPendingRestore(context, JsonInstant))
+        assertTrue(owned.isFile)
+        assertEquals(owner, store.ownerOf("upload/owned.png"))
+        assertNull("missing uploads must not be restored as stale owners", store.ownerOf("upload/missing.png"))
+    }
+
+    @Test fun filesManagerDeleteReleasesSharedPrefsOwnership() = runBlocking {
+        val app = InstrumentationRegistry.getInstrumentation().targetContext
+        app.getSharedPreferences("web_file_ownership", Context.MODE_PRIVATE).edit().clear().commit()
+        val store = SharedPrefsWebFileOwnershipStore(context)
+        val scope = AppScope()
+        val filesManager = FilesManager(
+            context = context,
+            repository = FilesRepository(liveDatabase.managedFileDao()),
+            appScope = scope,
+            webFileOwnershipStore = store,
+        )
+        try {
+            val entity = filesManager.saveUploadFromBytes(
+                bytes = "owned".toByteArray(),
+                displayName = "owned.txt",
+                mimeType = "text/plain",
+            )
+            val owner = Uuid.random()
+            store.claim(entity.relativePath, owner)
+            assertEquals(owner, store.ownerOf(entity.relativePath))
+            assertTrue(filesManager.delete(entity.id, deleteFromDisk = true))
+            assertNull(store.ownerOf(entity.relativePath))
+            assertFalse(File(context.filesDir, entity.relativePath).exists())
+        } finally {
+            scope.cancel()
+        }
     }
 
     private fun probe(database: AppDatabase): String = database.openHelper.readableDatabase

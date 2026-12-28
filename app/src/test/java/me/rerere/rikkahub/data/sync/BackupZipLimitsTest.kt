@@ -84,7 +84,7 @@ class BackupZipLimitsTest {
             includeFiles = true,
             includeSettings = true,
             databaseName = "rikka_hub",
-        ) { _, settingsFile ->
+        ) { _, settingsFile, _ ->
             assertTrue(settingsFile.isFile)
             stagedSettingsContent = settingsFile.readText()
         }
@@ -219,7 +219,7 @@ class BackupZipLimitsTest {
                 includeFiles = false,
                 includeSettings = true,
                 databaseName = "rikka_hub",
-            ) { _, _ -> error("invalid staged database/settings") }
+            ) { _, _, _ -> error("invalid staged database/settings") }
         }.exceptionOrNull()
         assertTrue("expected hook failure, got $error", error is IllegalStateException)
         assertStagingCleaned()
@@ -250,7 +250,7 @@ class BackupZipLimitsTest {
             includeSettings = true,
             databaseName = "rikka_hub",
             limits = limits,
-        ) { _, settingsFile ->
+        ) { _, settingsFile, _ ->
             assertTrue(settingsFile.isFile)
         }
         assertTrue("exact-limit archive must be restorable", restore.hasPending())

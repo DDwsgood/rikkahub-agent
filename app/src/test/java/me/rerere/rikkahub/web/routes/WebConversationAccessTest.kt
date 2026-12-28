@@ -1,11 +1,15 @@
 package me.rerere.rikkahub.web.routes
 
 import kotlinx.coroutines.runBlocking
+import me.rerere.rikkahub.data.bot.MAIN_BOT_CONVERSATION_ID
 import me.rerere.rikkahub.data.db.fts.MessageSearchResult
 import me.rerere.rikkahub.data.db.fts.MessageSearchSource
 import me.rerere.rikkahub.data.datastore.DEFAULT_ASSISTANT_ID
+import me.rerere.rikkahub.data.datastore.Settings
+import me.rerere.rikkahub.data.model.Assistant
 import me.rerere.rikkahub.data.model.Conversation
 import me.rerere.rikkahub.web.BadRequestException
+import me.rerere.rikkahub.web.ForbiddenException
 import me.rerere.rikkahub.web.NotFoundException
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertSame
@@ -113,12 +117,45 @@ class WebConversationAccessTest {
     }
 
     @Test
-    fun `legacy conversation cannot be adopted by move because the route gate rejects it before mutation`() = runBlocking {
-        val (_, rows, access) = fixture()
-        val legacyId = rows[1].conversation.id
-        val error = failureOf { access.requireVisibleId(legacyId.toString()) }
-        assertTrue(error is NotFoundException)
-        assertEquals("Conversation not found", error?.message)
+    fun `move pre-gate rejects legacy private and missing conversations before target work or mutation`() = runBlocking {
+        val (mainId, rows, access) = fixture()
+        val hiddenIds = listOf(
+            rows[1].conversation.id, // legacy assistant
+            rows[2].conversation.id, // second assistant
+            rows[3].conversation.id, // private session
+            Uuid.random(), // missing
+        )
+        for (id in hiddenIds) {
+            val error = failureOf { requireWebMoveConversationId(access, id.toString()) }
+            assertTrue(error is NotFoundException)
+            assertEquals("Conversation not found", error?.message)
+        }
+
+        // The reserved Main Bot conversation itself is never movable.
+        val mainBotRow = FakeRow(
+            Conversation.ofId(MAIN_BOT_CONVERSATION_ID, assistantId = DEFAULT_ASSISTANT_ID),
+            DEFAULT_ASSISTANT_ID,
+            visible = true,
+        )
+        val mainBotAccess = WebConversationAccess(FakeWebConversationStore(listOf(mainBotRow)))
+        val mainBotError = failureOf {
+            requireWebMoveConversationId(mainBotAccess, MAIN_BOT_CONVERSATION_ID.toString())
+        }
+        assertTrue(mainBotError is ForbiddenException)
+        assertEquals("Cannot move the main bot", mainBotError?.message)
+
+        // A visible Main Bot conversation passes the pre-gate and target validation only
+        // accepts the pinned Main Bot assistant.
+        assertEquals(mainId, requireWebMoveConversationId(access, mainId.toString()))
+        val settings = Settings(
+            assistants = listOf(Assistant(id = DEFAULT_ASSISTANT_ID, name = "Main Bot")),
+        )
+        val targetError = runCatching {
+            requireWebMoveTarget(Uuid.random().toString(), settings)
+        }.exceptionOrNull()
+        assertTrue(targetError is BadRequestException)
+        assertEquals("Conversations can only belong to the main bot", targetError?.message)
+        assertEquals(DEFAULT_ASSISTANT_ID, requireWebMoveTarget(DEFAULT_ASSISTANT_ID.toString(), settings))
     }
 
     @Test

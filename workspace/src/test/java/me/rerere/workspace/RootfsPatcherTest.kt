@@ -79,9 +79,20 @@ class RootfsPatcherTest {
     }
 
     @Test
-    fun `missing etc directory is a no-op and writes no marker`() {
+    fun `missing or symlinked etc directory fails closed instead of silently skipping patch`() {
         val linuxDir = tmp.newFolder("no-etc")
-        RootfsPatcher().patch(linuxDir)
+        org.junit.Assert.assertThrows(IllegalArgumentException::class.java) {
+            RootfsPatcher().patch(linuxDir)
+        }
         assertFalse(File(linuxDir, "etc").exists())
+
+        val outside = tmp.newFolder("outside-etc")
+        val symlinkRoot = tmp.newFolder("linked-etc-root")
+        java.nio.file.Files.createSymbolicLink(File(symlinkRoot, "etc").toPath(), outside.toPath())
+        org.junit.Assert.assertThrows(IllegalArgumentException::class.java) {
+            RootfsPatcher().patch(symlinkRoot)
+        }
+        assertFalse(File(outside, "resolv.conf").exists())
+        assertFalse(File(outside, ".rikkahub-patched").exists())
     }
 }

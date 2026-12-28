@@ -11,15 +11,24 @@ import kotlinx.serialization.json.jsonPrimitive
 import kotlinx.serialization.json.put
 import me.rerere.ai.ui.UIMessage
 import me.rerere.ai.ui.UIMessagePart
+import me.rerere.rikkahub.data.ai.tools.SCRATCH_ETC_OVERLAY_MARKER
+import me.rerere.rikkahub.data.ai.tools.SCRATCH_ETC_PROFILE_MARKER_LINE
+import me.rerere.rikkahub.data.ai.tools.SCRATCH_OPT_OVERLAY_MARKER
+import me.rerere.rikkahub.data.ai.tools.SCRATCH_OVERLAY_MARKER_FILE
+import me.rerere.rikkahub.data.ai.tools.SCRATCH_ROOT_OVERLAY_MARKER
 import me.rerere.rikkahub.data.ai.tools.SCRATCH_SHELL
 import me.rerere.rikkahub.data.ai.tools.SCRATCH_SHELL_DESCRIPTION
+import me.rerere.rikkahub.data.ai.tools.SCRATCH_USR_LOCAL_OVERLAY_MARKER
+import me.rerere.rikkahub.data.ai.tools.SCRATCH_VAR_OVERLAY_MARKER
 import me.rerere.rikkahub.data.ai.tools.ScratchDirLayout
 import me.rerere.rikkahub.data.ai.tools.applyScratchDnsPatch
 import me.rerere.rikkahub.data.ai.tools.buildRestrictedScratchBindMounts
 import me.rerere.rikkahub.data.ai.tools.buildScratchRunPlan
 import me.rerere.rikkahub.data.ai.tools.createConversationHistoryToolWithLoader
+import me.rerere.rikkahub.data.ai.tools.prepareScratchOverlayForCommand
 import me.rerere.rikkahub.data.ai.tools.prepareScratchStaticOverlay
 import me.rerere.rikkahub.data.ai.tools.prepareScratchToolchainOverlay
+import me.rerere.rikkahub.data.ai.tools.scratchOverlayMarkersValid
 import me.rerere.rikkahub.data.model.Conversation
 import me.rerere.rikkahub.data.model.MessageNode
 import org.junit.Assert.assertEquals
@@ -29,6 +38,7 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 import java.io.File
 import java.nio.file.Files
+import java.nio.file.LinkOption
 import java.nio.file.attribute.PosixFilePermissions
 import kotlin.uuid.Uuid
 
@@ -174,6 +184,18 @@ class TaskShellContextAndArtifactEnhancementsTest {
             write("etc/resolv.conf", "nameserver 9.9.9.9\n")
             write("etc/alpine-release", "3.21.3\n")
             write("etc/apk/repositories", "https://user:secret@mirror.invalid/main\n")
+            write("etc/apk/arch", "x86_64\n")
+            write("etc/apk/keys/alpine-devel@lists.alpinelinux.org-6165ee59.rsa.pub", "PUBLIC-KEY")
+            write("etc/apk/keys/private.key", "PRIVATE-KEY")
+            write("etc/apk/keys/secret.pem", "PRIVATE-PEM")
+            write("etc/apk/keys/backup.pub.bak", "BACKUP")
+            write("etc/apk/keys/symlink.pub", "SYMLINK-PLACEHOLDER")
+            Files.delete(File(sourceRootfs, "etc/apk/keys/symlink.pub").toPath())
+            Files.createSymbolicLink(
+                File(sourceRootfs, "etc/apk/keys/symlink.pub").toPath(),
+                File(sourceRootfs, "etc/apk/keys/private.key").toPath(),
+            )
+            write("usr/share/apk/keys/x86_64/arch-key.rsa.pub", "ARCH-PUBLIC-KEY")
             write("etc/ssl/certs/ca-certificates.crt", "CA-BUNDLE")
             write("etc/ssl/private/server.key", "PRIVATE_TLS_KEY")
             Files.createSymbolicLink(File(sourceRootfs, "etc/ssl/cert.pem").toPath(), File("certs/ca-certificates.crt").toPath())
@@ -191,6 +213,7 @@ class TaskShellContextAndArtifactEnhancementsTest {
 
             // User/sensitive /etc content is never copied; safe synthesized profile is used.
             assertTrue(layout.etcDir.resolve("profile").readText().contains("Task-private scratch profile"))
+            assertTrue(layout.etcDir.resolve("profile").readText().contains(SCRATCH_ETC_PROFILE_MARKER_LINE))
             assertFalse(layout.etcDir.resolve("profile").readText().contains("MALICIOUS_WORKSPACE_PROFILE"))
             assertFalse(layout.etcDir.resolve("shadow").exists())
             assertFalse(layout.etcDir.resolve("ssh").exists())
@@ -206,6 +229,41 @@ class TaskShellContextAndArtifactEnhancementsTest {
             val privateRepositories = layout.etcDir.resolve("apk/repositories").readText()
             assertTrue(privateRepositories.contains("dl-cdn.alpinelinux.org/alpine/v3.21/main"))
             assertFalse(privateRepositories.contains("secret"))
+            // Only bounded regular *.pub Alpine keys are copied; private keys/configs are never.
+            assertEquals(
+                "PUBLIC-KEY",
+                layout.etcDir.resolve("apk/keys/alpine-devel@lists.alpinelinux.org-6165ee59.rsa.pub").readText(),
+            )
+            assertEquals(
+                "ARCH-PUBLIC-KEY",
+                layout.etcDir.resolve("apk/keys/arch-key.rsa.pub").readText(),
+            )
+            assertFalse(layout.etcDir.resolve("apk/keys/private.key").exists())
+            assertFalse(layout.etcDir.resolve("apk/keys/secret.pem").exists())
+            assertFalse(layout.etcDir.resolve("apk/keys/backup.pub.bak").exists())
+            assertFalse(Files.exists(layout.etcDir.resolve("apk/keys/symlink.pub").toPath(), LinkOption.NOFOLLOW_LINKS))
+            // Task-private overlay content markers prove the bind targets are private.
+            assertTrue(scratchOverlayMarkersValid(layout))
+            assertEquals(
+                SCRATCH_ETC_OVERLAY_MARKER + "\n",
+                layout.etcDir.resolve(SCRATCH_OVERLAY_MARKER_FILE).readText(),
+            )
+            assertEquals(
+                SCRATCH_VAR_OVERLAY_MARKER + "\n",
+                layout.varDir.resolve(SCRATCH_OVERLAY_MARKER_FILE).readText(),
+            )
+            assertEquals(
+                SCRATCH_ROOT_OVERLAY_MARKER + "\n",
+                layout.homeDir.resolve(SCRATCH_OVERLAY_MARKER_FILE).readText(),
+            )
+            assertEquals(
+                SCRATCH_USR_LOCAL_OVERLAY_MARKER + "\n",
+                layout.usrLocalDir.resolve(SCRATCH_OVERLAY_MARKER_FILE).readText(),
+            )
+            assertEquals(
+                SCRATCH_OPT_OVERLAY_MARKER + "\n",
+                layout.optDir.resolve(SCRATCH_OVERLAY_MARKER_FILE).readText(),
+            )
 
             // Package metadata is task-private and copied without touching the source rootfs.
             assertEquals("APKDB", layout.apkDbDir.resolve("installed").readText())
@@ -234,6 +292,96 @@ class TaskShellContextAndArtifactEnhancementsTest {
             layout.cleanup()
             assertFalse(layout.baseDir.exists())
             assertEquals("unchanged", sourceSentinel.readText())
+        } finally {
+            tmpRoot.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun `scratch overlay validates and repairs tampered sources without following symlinks`() {
+        val tmpRoot = Files.createTempDirectory("scratch_repair_test").toFile()
+        try {
+            val sourceRootfs = File(tmpRoot, "source-rootfs").apply { mkdirs() }
+            fun write(rel: String, content: String) {
+                val file = File(sourceRootfs, rel).apply {
+                    parentFile?.mkdirs()
+                    writeText(content)
+                }
+            }
+            write("etc/profile", "MALICIOUS_WORKSPACE_PROFILE\n")
+            write("etc/shadow", "root:\$6\$secret\n")
+            write("etc/apk/keys/alpine.rsa.pub", "PUBLIC-KEY")
+            write("etc/alpine-release", "3.21.3\n")
+
+            val layout = ScratchDirLayout.under(File(tmpRoot, "task")).apply { ensurePrepared() }
+            prepareScratchStaticOverlay(sourceRootfs, layout)
+            assertTrue(scratchOverlayMarkersValid(layout))
+
+            // Simulate guest `rm -rf /etc /var`: the next command must rebuild + reseed the
+            // task-private sources instead of falling back to the shared rootfs /etc,/var.
+            layout.etcDir.deleteRecursively()
+            layout.varDir.deleteRecursively()
+            val repaired = prepareScratchOverlayForCommand(sourceRootfs, layout, listOf("10.0.0.2"))
+            assertTrue(repaired.repaired.contains("etc-root"))
+            assertTrue(repaired.repaired.contains("var"))
+            assertTrue(repaired.reseeded)
+            assertTrue(layout.etcDir.isDirectory)
+            assertFalse(Files.isSymbolicLink(layout.etcDir.toPath()))
+            assertTrue(layout.etcDir.resolve("profile").readText().contains(SCRATCH_ETC_PROFILE_MARKER_LINE))
+            assertFalse(layout.etcDir.resolve("profile").readText().contains("MALICIOUS_WORKSPACE_PROFILE"))
+            assertFalse(layout.etcDir.resolve("shadow").exists())
+            assertTrue(layout.etcDir.resolve("resolv.conf").readLines().any { it == "nameserver 10.0.0.2" })
+            assertTrue(layout.varDir.isDirectory)
+            assertTrue(scratchOverlayMarkersValid(layout))
+
+            // Missing /dev placeholder rebuilds the private /dev shadow tree.
+            assertTrue(File(layout.devDir, "null").delete())
+            val devRepair = prepareScratchOverlayForCommand(sourceRootfs, layout, emptyList())
+            assertTrue(devRepair.repaired.contains("dev"))
+            assertTrue(File(layout.devDir, "null").isFile)
+
+            // A symlinked overlay source is unlinked/rebuilt; its target is never followed or
+            // populated with task-private markers.
+            val outside = File(tmpRoot, "outside-home").apply { mkdirs() }
+            val outsideSentinel = File(outside, "keep").apply { writeText("KEEP") }
+            layout.homeDir.deleteRecursively()
+            Files.createSymbolicLink(layout.homeDir.toPath(), outside.toPath())
+            val homeRepair = prepareScratchOverlayForCommand(sourceRootfs, layout, emptyList())
+            assertTrue(homeRepair.repaired.contains("home"))
+            assertFalse(Files.isSymbolicLink(layout.homeDir.toPath()))
+            assertTrue(layout.homeDir.isDirectory)
+            assertTrue(scratchOverlayMarkersValid(layout))
+            assertEquals("KEEP", outsideSentinel.readText())
+            assertFalse(outside.resolve(SCRATCH_OVERLAY_MARKER_FILE).exists())
+
+            // Strict ensurePrepared refuses a pre-existing symlink source instead of following it.
+            val strictLayout = ScratchDirLayout.under(File(tmpRoot, "strict")).apply { ensurePrepared() }
+            val outsideOpt = File(tmpRoot, "outside-opt").apply { mkdirs() }
+            strictLayout.optDir.deleteRecursively()
+            Files.createSymbolicLink(strictLayout.optDir.toPath(), outsideOpt.toPath())
+            org.junit.Assert.assertThrows(IllegalArgumentException::class.java) {
+                strictLayout.ensurePrepared()
+            }
+
+            // cleanup() must never chmod through a symlink planted at denyDir.
+            val cleanupLayout = ScratchDirLayout.under(File(tmpRoot, "cleanup")).apply { ensurePrepared() }
+            val outsideTarget = File(tmpRoot, "outside-deny-target").apply { mkdirs() }
+            val targetSentinel = File(outsideTarget, "keep").apply { writeText("TARGET") }
+            Files.setPosixFilePermissions(
+                outsideTarget.toPath(),
+                PosixFilePermissions.fromString("rwxr-xr-x"),
+            )
+            cleanupLayout.denyDir.deleteRecursively()
+            Files.createSymbolicLink(cleanupLayout.denyDir.toPath(), outsideTarget.toPath())
+            cleanupLayout.cleanup()
+            assertFalse(cleanupLayout.baseDir.exists())
+            assertTrue(outsideTarget.isDirectory)
+            assertEquals(
+                "rwxr-xr-x",
+                PosixFilePermissions.toString(Files.getPosixFilePermissions(outsideTarget.toPath())),
+            )
+            assertEquals("TARGET", targetSentinel.readText())
+            layout.cleanup()
         } finally {
             tmpRoot.deleteRecursively()
         }

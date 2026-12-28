@@ -6,7 +6,9 @@ import java.io.File
 import java.io.OutputStream
 import java.nio.file.Files
 import java.nio.file.LinkOption
+import java.nio.file.NoSuchFileException
 import java.nio.file.attribute.BasicFileAttributes
+import java.nio.file.attribute.PosixFileAttributeView
 import java.nio.file.attribute.PosixFilePermissions
 import kotlin.uuid.Uuid
 import kotlinx.coroutines.CancellationException
@@ -95,67 +97,228 @@ internal data class ScratchDirLayout(
     val devDir: File,
     val denyDir: File,
 ) {
+    /**
+     * Strict initial preparation: creates missing layout directories through FD-relative
+     * `O_NOFOLLOW` traversal and refuses existing symlink/non-directory sources instead of
+     * following them. Used by fresh layouts and tests.
+     */
     fun ensurePrepared() {
-        baseDir.mkdirs()
-        prootTempDir.mkdirs()
-        WorkspaceTempDirs.ensureGuestTempSubdirs(guestTempDir)
-        varDir.mkdirs()
-        listOf(varTmpDir, varLogDir, varCacheDir, varLibDir, File(varDir, "run")).forEach { it.mkdirs() }
-        etcRootDir.mkdirs()
-        etcDir.mkdirs()
-        optDir.mkdirs()
-        usrLocalDir.mkdirs()
-        File(usrLocalDir, "bin").mkdirs()
-        srvDir.mkdirs()
-        mntDir.mkdirs()
-        mediaDir.mkdirs()
-        apkDbDir.mkdirs()
-        homeDir.mkdirs()
-        usersHomeDir.mkdirs()
-        runCatching { Files.setPosixFilePermissions(homeDir.toPath(), PosixFilePermissions.fromString("rwx------")) }
-        runCatching {
-            Files.setPosixFilePermissions(usersHomeDir.toPath(), PosixFilePermissions.fromString("rwxr-xr-x"))
-        }
-        // Make the task-private runtime/var/overlay directories writable by the app UID (the
-        // PRoot guest root maps to that UID) so tools writing logs/caches/lib state do not
-        // fail with EACCES.
-        listOf(
-            varDir, varTmpDir, varLogDir, varCacheDir, varLibDir, File(varDir, "run"),
-            etcDir, optDir, usrLocalDir, srvDir, mntDir, mediaDir, apkDbDir,
-        ).forEach { dir ->
-            runCatching { Files.setPosixFilePermissions(dir.toPath(), PosixFilePermissions.fromString("rwxr-xr-x")) }
-        }
-        runDir.mkdirs()
-        File(runDir, "lock").mkdirs()
-        shmDir.mkdirs()
-        procDir.mkdirs()
-        sysDir.mkdirs()
-        devDir.mkdirs()
-        File(devDir, "shm").mkdirs()
-        for (name in SCRATCH_SAFE_DEVICE_NAMES) {
-            val placeholder = File(devDir, name)
-            if (!Files.exists(placeholder.toPath(), LinkOption.NOFOLLOW_LINKS)) {
-                runCatching { placeholder.createNewFile() }
+        ensureBaseDirStrict()
+        for ((top, rels) in TOP_LEVEL_DIR_SPECS) {
+            for (rel in rels) {
+                val result = runCatching { WorkspaceSafeFiles.statEntryNoFollow(baseDir, rel) }
+                if (result.isSuccess) {
+                    val attrs = result.getOrThrow()
+                    require(!attrs.isSymbolicLink && attrs.isDirectory) {
+                        "Scratch overlay source is not a real directory: $rel"
+                    }
+                } else {
+                    val error = result.exceptionOrNull()
+                    if (error !is NoSuchFileException) {
+                        throw IllegalArgumentException("Scratch overlay source invalid: $rel", error)
+                    }
+                }
             }
+            if (top == "dev") validateDevPlaceholdersForPrepare()
+            rels.forEach { rel ->
+                WorkspaceSafeFiles.withPinnedDir(
+                    baseDir,
+                    rel.split('/'),
+                    createMissing = true,
+                ) { _, _ -> }
+            }
+            if (top == "dev") createDevPlaceholders()
+            applyTopModes(rels)
         }
-        if (!denyDir.exists()) {
-            denyDir.mkdirs()
-        }
-        // Empty 0000 directory used to shadow /workspace and other restricted directories so any
-        // access returns EACCES without exposing host/user data or breaking legitimate runtime dirs.
-        runCatching { Files.setPosixFilePermissions(denyDir.toPath(), PosixFilePermissions.fromString("---------")) }
     }
 
+    /**
+     * Validates every bind-source tree before each restricted launch, inside the caller's lock.
+     * Missing entries are created safely; any missing/symlink/wrong-type top-level tree is
+     * deleted without following links and rebuilt from scratch. Returns repaired top-level
+     * names so the caller reseeds the static overlay (never silently falling back to rootfs).
+     */
+    fun ensurePreparedForLaunch(): List<String> {
+        ensureBaseDirStrict()
+        val repaired = mutableListOf<String>()
+        for ((top, rels) in TOP_LEVEL_DIR_SPECS) {
+            if (!isTopTreeValid(top, rels)) {
+                val topPath = baseDir.toPath().resolve(top)
+                val existed = Files.exists(topPath, LinkOption.NOFOLLOW_LINKS)
+                val deleted = WorkspaceSafeFiles.deleteChildInRootNoFollow(
+                    root = baseDir,
+                    relPath = top,
+                    recursive = true,
+                )
+                if (existed && !deleted) {
+                    throw IllegalStateException("Scratch overlay repair failed for $top")
+                }
+                rebuildTopTree(top, rels)
+                repaired += top
+            }
+            // Re-assert safe task-private permissions even when the tree type was valid.
+            applyTopModes(rels)
+        }
+        return repaired
+    }
+
+    /**
+     * Deletes the task layout strictly without following symlinks. Only chmods `deny` when it
+     * is a verified real directory under a verified real base dir, so a symlink planted at
+     * `deny` can never chmod an external target.
+     */
     fun cleanup() {
-        runCatching {
-            if (denyDir.exists()) {
-                Files.setPosixFilePermissions(denyDir.toPath(), PosixFilePermissions.fromString("rwx------"))
+        val baseAttrs = runCatching {
+            Files.readAttributes(
+                baseDir.toPath(),
+                BasicFileAttributes::class.java,
+                LinkOption.NOFOLLOW_LINKS,
+            )
+        }.getOrNull()
+        if (baseAttrs != null && baseAttrs.isDirectory && !baseAttrs.isSymbolicLink) {
+            val denyAttrs = runCatching {
+                WorkspaceSafeFiles.statEntryNoFollow(baseDir, "deny")
+            }.getOrNull()
+            if (denyAttrs != null && denyAttrs.isDirectory && !denyAttrs.isSymbolicLink) {
+                runCatching { chmodDirNoFollow("deny", "rwx------") }
             }
         }
         WorkspaceSafeFiles.deleteRecursivelyNoFollow(baseDir)
     }
 
+    private fun ensureBaseDirStrict() {
+        val path = baseDir.toPath()
+        if (!Files.exists(path, LinkOption.NOFOLLOW_LINKS)) {
+            Files.createDirectories(path)
+        }
+        val attrs = Files.readAttributes(path, BasicFileAttributes::class.java, LinkOption.NOFOLLOW_LINKS)
+        require(!attrs.isSymbolicLink) { "Scratch layout base cannot be a symlink" }
+        require(attrs.isDirectory) { "Scratch layout base is not a directory" }
+    }
+
+    private fun isTopTreeValid(top: String, rels: List<String>): Boolean {
+        for (rel in rels) {
+            val attrs = runCatching { WorkspaceSafeFiles.statEntryNoFollow(baseDir, rel) }.getOrNull()
+                ?: return false
+            if (attrs.isSymbolicLink || !attrs.isDirectory) return false
+        }
+        if (top == "dev") {
+            for (name in SCRATCH_SAFE_DEVICE_NAMES) {
+                val attrs = runCatching {
+                    WorkspaceSafeFiles.statEntryNoFollow(baseDir, "dev/$name")
+                }.getOrNull() ?: return false
+                if (attrs.isSymbolicLink || !attrs.isRegularFile) return false
+            }
+        }
+        return true
+    }
+
+    private fun rebuildTopTree(top: String, rels: List<String>) {
+        for (rel in rels) {
+            WorkspaceSafeFiles.withPinnedDir(
+                baseDir,
+                rel.split('/'),
+                createMissing = true,
+            ) { _, _ -> }
+        }
+        if (top == "dev") createDevPlaceholders()
+        applyTopModes(rels)
+    }
+
+    private fun validateDevPlaceholdersForPrepare() {
+        for (name in SCRATCH_SAFE_DEVICE_NAMES) {
+            val result = runCatching { WorkspaceSafeFiles.statEntryNoFollow(baseDir, "dev/$name") }
+            if (result.isSuccess) {
+                val attrs = result.getOrThrow()
+                require(!attrs.isSymbolicLink && attrs.isRegularFile) {
+                    "Scratch /dev placeholder is invalid: $name"
+                }
+            } else if (result.exceptionOrNull() !is NoSuchFileException) {
+                throw IllegalArgumentException("Scratch /dev placeholder invalid: $name", result.exceptionOrNull())
+            }
+        }
+    }
+
+    private fun createDevPlaceholders() {
+        for (name in SCRATCH_SAFE_DEVICE_NAMES) {
+            val attrs = runCatching {
+                WorkspaceSafeFiles.statEntryNoFollow(baseDir, "dev/$name")
+            }.getOrNull()
+            if (attrs != null) {
+                require(!attrs.isSymbolicLink && attrs.isRegularFile) {
+                    "Scratch /dev placeholder is invalid: $name"
+                }
+                continue
+            }
+            WorkspaceSafeFiles.writeBytesNoFollowWithMeta(
+                root = baseDir,
+                relPath = "dev/$name",
+                bytes = ByteArray(0),
+                overwrite = true,
+                displayPath = "/dev/$name",
+            )
+        }
+    }
+
+    private fun applyTopModes(rels: List<String>) {
+        for (rel in rels) {
+            val mode = DIR_MODES[rel] ?: "rwxr-xr-x"
+            runCatching { chmodDirNoFollow(rel, mode) }
+        }
+    }
+
+    private fun chmodDirNoFollow(relPath: String, mode: String) {
+        val segments = relPath.split('/')
+        val parentSegments = segments.dropLast(1)
+        val leaf = segments.last()
+        WorkspaceSafeFiles.withPinnedDir(baseDir, parentSegments, createMissing = false) { sds, dirPath ->
+            val view = sds.getFileAttributeView(
+                dirPath.fileSystem.getPath(leaf),
+                PosixFileAttributeView::class.java,
+                LinkOption.NOFOLLOW_LINKS,
+            )
+            view.setPermissions(PosixFilePermissions.fromString(mode))
+        }
+    }
+
     companion object {
+        private val TOP_LEVEL_DIR_SPECS: List<Pair<String, List<String>>> = listOf(
+            "proot-tmp" to listOf("proot-tmp"),
+            "guest-tmp" to listOf("guest-tmp", "guest-tmp/.cache", "guest-tmp/.runtime"),
+            "etc-root" to listOf("etc-root", "etc-root/etc"),
+            "opt" to listOf("opt"),
+            "usr-local" to listOf("usr-local", "usr-local/bin"),
+            "srv" to listOf("srv"),
+            "mnt" to listOf("mnt"),
+            "media" to listOf("media"),
+            "apk-db" to listOf("apk-db"),
+            "home" to listOf("home"),
+            "users-home" to listOf("users-home"),
+            "run" to listOf("run", "run/lock"),
+            "shm" to listOf("shm"),
+            "proc" to listOf("proc"),
+            "sys" to listOf("sys"),
+            "dev" to listOf("dev", "dev/shm"),
+            "var" to listOf(
+                "var",
+                "var/tmp",
+                "var/log",
+                "var/cache",
+                "var/lib",
+                "var/run",
+            ),
+            "deny" to listOf("deny"),
+        )
+
+        private val DIR_MODES: Map<String, String> = mapOf(
+            "home" to "rwx------",
+            "guest-tmp/.runtime" to "rwx------",
+            "deny" to "---------",
+            "proc" to "r-xr-xr-x",
+            "sys" to "r-xr-xr-x",
+            "dev" to "r-xr-xr-x",
+        )
+
         fun under(rootDir: File): ScratchDirLayout {
             val varDir = File(rootDir, "var")
             val etcRootDir = File(rootDir, "etc-root")
@@ -356,15 +519,17 @@ internal class ScratchShellCloseGate {
  * rootfs/toolchain (so `bash`, `python3`, `node`, `git`, `rg`, `fd`, `jq`, `curl`, `ssh`,
  * `zip`, `uv`, etc. are available exactly like workspace_shell), while mounting task-private
  * dirs over `/etc` (minimal safe synthesized copy), `/opt`, `/usr/local`, `/srv`, `/mnt`,
- * `/media`, `/root`, `/home`, `/tmp`, `/var`, `/run`, `/dev/shm` and denying `/workspace`
- * plus user-storage targets (`/sdcard`, `/shared`, `/upload`, `/tool_outputs`, `/skills`).
+ * `/media`, `/root`, `/home`, `/tmp`, `/var`, `/run`, `/dev/shm`, `/proc` (empty shadow),
+ * `/sys` (empty shadow), `/dev` (safe device binds only) and denying `/workspace` plus
+ * user-storage targets (`/sdcard`, `/shared`, `/upload`, `/tool_outputs`, `/skills`).
  * `/lib/apk/db` and Debian dpkg status are copied task-private when present.
  *
  * PRoot has no native read-only bind, so the shared system toolchain directories (`/usr`,
  * `/bin`, `/sbin`, `/lib`, `/lib64`) are still reused from the workspace rootfs and are
- * writable; `/usr/local` and `/opt` are hidden. Only the task's isolated cache folder is
- * deleted on close; the user's workspace `/workspace` files are never mounted and the shared
- * toolchain rootfs is never deleted.
+ * writable; `/usr/local` and `/opt` are hidden. Every command validates and repairs its
+ * task-private bind sources with NOFOLLOW checks before launch; only the task's isolated cache
+ * folder is deleted on close; the user's workspace `/workspace` files are never mounted and the
+ * shared toolchain rootfs is never deleted.
  */
 internal class TaskScratchShell(
     private val context: Context,
@@ -377,23 +542,17 @@ internal class TaskScratchShell(
     )
     private val prepLock = Any()
     private val closeGate = ScratchShellCloseGate()
-    private var prepared = false
-    private var overlaySeeded = false
     private var overlayWarnings: List<String> = emptyList()
 
     private fun ensurePrepared() {
         synchronized(prepLock) {
             check(!closeGate.isClosed) { "Temporary shell closed" }
-            if (prepared) return
-            layout.ensurePrepared()
-            prepared = true
+            layout.ensurePreparedForLaunch()
         }
     }
 
     private fun cleanupResources() {
         synchronized(prepLock) {
-            prepared = false
-            overlaySeeded = false
             overlayWarnings = emptyList()
             runCatching { layout.cleanup() }
         }
@@ -476,13 +635,7 @@ internal class TaskScratchShell(
                 try {
                     runInterruptible(Dispatchers.IO) {
                         synchronized(prepLock) {
-                            ensurePrepared()
-                            if (!overlaySeeded) {
-                                val warnings = prepareScratchStaticOverlay(linuxDir, layout)
-                                overlayWarnings = warnings
-                                overlaySeeded = true
-                                warnings.forEach { warning -> Log.w(TAG, warning) }
-                            }
+                            check(!closeGate.isClosed) { "Temporary shell closed" }
                             val dnsServers = activeNetworkDnsServers(context)
                             if (dnsServers.isEmpty()) {
                                 Log.w(
@@ -490,7 +643,14 @@ internal class TaskScratchShell(
                                     "No active network DNS for scratch shell; preserving custom DNS or using defaults",
                                 )
                             }
-                            applyScratchDnsPatch(layout, dnsServers)
+                            val prep = prepareScratchOverlayForCommand(linuxDir, layout, dnsServers)
+                            prep.repaired.forEach { top ->
+                                Log.w(TAG, "Scratch overlay source validated/rebuilt before launch: $top")
+                            }
+                            if (prep.reseeded) {
+                                overlayWarnings = prep.warnings.orEmpty()
+                                overlayWarnings.forEach { warning -> Log.w(TAG, warning) }
+                            }
                         }
                     }
                 } catch (ce: CancellationException) {

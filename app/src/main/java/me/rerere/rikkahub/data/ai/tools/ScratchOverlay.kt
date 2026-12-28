@@ -12,11 +12,24 @@ import me.rerere.workspace.WorkspaceSafeFiles
 /** Maximum accepted size when seeding the standalone uv executable into task-private HOME. */
 internal const val SCRATCH_UV_MAX_BYTES: Long = 64L * 1024 * 1024
 
+internal const val SCRATCH_OVERLAY_MARKER_FILE = ".rikkahub-scratch-marker"
+internal const val SCRATCH_ETC_PROFILE_MARKER_LINE = "# RIKKA_SCRATCH_PROFILE_MARKER=task-private-v1"
+internal const val SCRATCH_ETC_OVERLAY_MARKER = "RIKKA_SCRATCH_ETC_MARKER=task-private-v1"
+internal const val SCRATCH_VAR_OVERLAY_MARKER = "RIKKA_SCRATCH_VAR_MARKER=task-private-v1"
+internal const val SCRATCH_ROOT_OVERLAY_MARKER = "RIKKA_SCRATCH_ROOT_MARKER=task-private-v1"
+internal const val SCRATCH_USR_LOCAL_OVERLAY_MARKER = "RIKKA_SCRATCH_USR_LOCAL_MARKER=task-private-v1"
+internal const val SCRATCH_OPT_OVERLAY_MARKER = "RIKKA_SCRATCH_OPT_MARKER=task-private-v1"
+
 private const val SCRATCH_ETC_FILE_MODE = "rw-r--r--"
 private const val SCRATCH_EXECUTABLE_MODE = "rwx------"
 private const val SCRATCH_APK_DB_MAX_BYTES: Long = 16L * 1024 * 1024
 private const val SCRATCH_APK_DB_MAX_FILES: Int = 4096
 private const val SCRATCH_DPKG_STATUS_MAX_BYTES: Long = 8L * 1024 * 1024
+private const val SCRATCH_APK_KEY_MAX_BYTES: Long = 64L * 1024
+private const val SCRATCH_APK_KEYS_MAX_FILES: Int = 64
+private const val SCRATCH_APK_KEYS_MAX_TOTAL_BYTES: Long = 1024L * 1024
+private val SCRATCH_APK_PUBLIC_KEY_NAME = Regex("[A-Za-z0-9._@+-]+\\.pub")
+private val SCRATCH_APK_ARCH = Regex("[A-Za-z0-9_-]{1,32}")
 
 private data class SafeEtcCopySpec(val relPath: String, val maxBytes: Long)
 
@@ -36,7 +49,8 @@ private val SCRATCH_SAFE_ETC_FILES: List<SafeEtcCopySpec> = listOf(
     SafeEtcCopySpec("protocols", 512L * 1024),
 )
 
-private const val SCRATCH_ETC_PROFILE = """# Task-private scratch profile (synthesized; workspace /etc/profile is never read).
+private val SCRATCH_ETC_PROFILE = SCRATCH_ETC_PROFILE_MARKER_LINE + "\n" +
+    """# Task-private scratch profile (synthesized; workspace /etc/profile is never read).
 PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
 export PATH
 umask 022
@@ -81,6 +95,15 @@ internal fun prepareScratchStaticOverlay(
     writeScratchEtcText(layout, "passwd", SCRATCH_ETC_PASSWD)
     writeScratchEtcText(layout, "group", SCRATCH_ETC_GROUP)
     writeScratchEtcText(layout, "nsswitch.conf", SCRATCH_ETC_NSSWITCH)
+    writeScratchOverlayMarker(layout.etcDir, SCRATCH_ETC_OVERLAY_MARKER, "/etc/$SCRATCH_OVERLAY_MARKER_FILE")
+    writeScratchOverlayMarker(layout.varDir, SCRATCH_VAR_OVERLAY_MARKER, "/var/$SCRATCH_OVERLAY_MARKER_FILE")
+    writeScratchOverlayMarker(layout.homeDir, SCRATCH_ROOT_OVERLAY_MARKER, "/root/$SCRATCH_OVERLAY_MARKER_FILE")
+    writeScratchOverlayMarker(
+        layout.usrLocalDir,
+        SCRATCH_USR_LOCAL_OVERLAY_MARKER,
+        "/usr/local/$SCRATCH_OVERLAY_MARKER_FILE",
+    )
+    writeScratchOverlayMarker(layout.optDir, SCRATCH_OPT_OVERLAY_MARKER, "/opt/$SCRATCH_OVERLAY_MARKER_FILE")
 
     // Explicit allow-list of safe regular files from the workspace rootfs /etc.
     for (spec in SCRATCH_SAFE_ETC_FILES) {
@@ -124,6 +147,10 @@ internal fun prepareScratchStaticOverlay(
     ) {
         createScratchSymlink(osRelease, "/usr/lib/os-release", warnings, "etc/os-release")
     }
+    // Alpine apk verifies repository signatures with public keys in /etc/apk/keys (apk-tools 3
+    // trusts only /etc/apk/keys; newer key packages also install under /usr/share/apk/keys).
+    // Copy only bounded regular *.pub files; private keys/user configs are never copied.
+    copySafeAlpinePublicKeys(sourceRootfs, layout, warnings)
 
     // Alpine apk database: copy regular files into a task-private directory so `apk` reads
     // installed-package metadata without mutating the shared rootfs database.
@@ -242,6 +269,152 @@ internal fun applyScratchDnsPatch(layout: ScratchDirLayout, dnsServers: List<Str
         layout.etcRootDir,
         RootfsPatchOptions(nameservers = dnsServers),
     )
+}
+
+internal data class ScratchOverlayPreparation(
+    val repaired: List<String>,
+    val warnings: List<String>?,
+    val reseeded: Boolean,
+)
+
+/**
+ * Validates/repairs all task-private bind sources before every restricted scratch launch and
+ * reseeds the static overlay (including DNS patch) whenever a source tree was repaired or any
+ * required generated marker is missing/invalid. Must run under the caller's preparation lock.
+ */
+internal fun prepareScratchOverlayForCommand(
+    sourceRootfs: File,
+    layout: ScratchDirLayout,
+    dnsServers: List<String>,
+): ScratchOverlayPreparation {
+    val repaired = layout.ensurePreparedForLaunch()
+    val needsSeed = repaired.isNotEmpty() || !scratchOverlayMarkersValid(layout)
+    val warnings = if (needsSeed) prepareScratchStaticOverlay(sourceRootfs, layout) else null
+    applyScratchDnsPatch(layout, dnsServers)
+    return ScratchOverlayPreparation(
+        repaired = repaired,
+        warnings = warnings,
+        reseeded = needsSeed,
+    )
+}
+
+/** True only when the generated profile marker and all task-private overlay content markers match. */
+internal fun scratchOverlayMarkersValid(layout: ScratchDirLayout): Boolean {
+    val profile = readScratchSmallFileNoFollow(layout.etcRootDir, "etc/profile", 64L * 1024) ?: return false
+    if (profile.lineSequence().none { it.trim() == SCRATCH_ETC_PROFILE_MARKER_LINE }) return false
+    return markerMatches(layout.etcDir, SCRATCH_ETC_OVERLAY_MARKER) &&
+        markerMatches(layout.varDir, SCRATCH_VAR_OVERLAY_MARKER) &&
+        markerMatches(layout.homeDir, SCRATCH_ROOT_OVERLAY_MARKER) &&
+        markerMatches(layout.usrLocalDir, SCRATCH_USR_LOCAL_OVERLAY_MARKER) &&
+        markerMatches(layout.optDir, SCRATCH_OPT_OVERLAY_MARKER)
+}
+
+private fun markerMatches(root: File, expected: String): Boolean {
+    val content = readScratchSmallFileNoFollow(root, SCRATCH_OVERLAY_MARKER_FILE, 4096) ?: return false
+    return content.trim() == expected
+}
+
+private fun readScratchSmallFileNoFollow(root: File, relPath: String, maxBytes: Long): String? {
+    return try {
+        val attrs = WorkspaceSafeFiles.statRegularFileNoFollow(root, relPath, relPath)
+        if (!attrs.isRegularFile || attrs.size() <= 0L || attrs.size() > maxBytes) return null
+        WorkspaceSafeFiles.openInputStreamNoFollow(root, relPath, relPath).use { input ->
+            val out = java.io.ByteArrayOutputStream()
+            val buffer = ByteArray(1024)
+            var total = 0L
+            while (true) {
+                val read = input.read(buffer)
+                if (read < 0) break
+                total += read
+                if (total > maxBytes) return null
+                out.write(buffer, 0, read)
+            }
+            String(out.toByteArray(), Charsets.UTF_8)
+        }
+    } catch (_: Throwable) {
+        null
+    }
+}
+
+private fun writeScratchOverlayMarker(rootDir: File, marker: String, displayPath: String) {
+    val written = WorkspaceSafeFiles.writeBytesNoFollowWithMeta(
+        root = rootDir,
+        relPath = SCRATCH_OVERLAY_MARKER_FILE,
+        bytes = (marker + "\n").toByteArray(Charsets.UTF_8),
+        overwrite = true,
+        displayPath = displayPath,
+    )
+    runCatching {
+        Files.setPosixFilePermissions(written.file.toPath(), PosixFilePermissions.fromString(SCRATCH_ETC_FILE_MODE))
+    }
+}
+
+private fun copySafeAlpinePublicKeys(
+    sourceRootfs: File,
+    layout: ScratchDirLayout,
+    warnings: MutableList<String>,
+) {
+    val arch = runCatching {
+        val attrs = WorkspaceSafeFiles.statRegularFileNoFollow(sourceRootfs, "etc/apk/arch", "etc/apk/arch")
+        if (!attrs.isRegularFile || attrs.size() <= 0L || attrs.size() > 64L) return@runCatching null
+        val content = WorkspaceSafeFiles.openInputStreamNoFollow(sourceRootfs, "etc/apk/arch", "etc/apk/arch")
+            .use { input ->
+                val buf = ByteArray(64)
+                val n = input.read(buf).coerceAtLeast(0)
+                String(buf, 0, n, Charsets.UTF_8).trim()
+            }
+        content.takeIf { SCRATCH_APK_ARCH.matches(it) }
+    }.getOrNull()
+    val sourceDirs = buildList {
+        add("etc/apk/keys")
+        add("usr/share/apk/keys")
+        if (arch != null) add("usr/share/apk/keys/$arch")
+    }
+    val seenNames = mutableSetOf<String>()
+    var copied = 0
+    var totalBytes = 0L
+    var limitWarned = false
+    for (srcDir in sourceDirs) {
+        if (copied >= SCRATCH_APK_KEYS_MAX_FILES) break
+        val entries = runCatching { WorkspaceSafeFiles.listDirNoFollow(sourceRootfs, srcDir) }.getOrNull()
+            ?: continue
+        for (entry in entries.sortedBy { it.name }) {
+            if (copied >= SCRATCH_APK_KEYS_MAX_FILES) {
+                if (!limitWarned) {
+                    warnings += "apk public keys copy stopped: file limit $SCRATCH_APK_KEYS_MAX_FILES reached"
+                    limitWarned = true
+                }
+                break
+            }
+            val name = entry.name
+            if (entry.isSymbolicLink || !entry.isRegularFile || entry.sizeBytes <= 0L) continue
+            if (!SCRATCH_APK_PUBLIC_KEY_NAME.matches(name) || name in seenNames) continue
+            if (entry.sizeBytes > SCRATCH_APK_KEY_MAX_BYTES) {
+                warnings += "apk public key skipped (exceeds $SCRATCH_APK_KEY_MAX_BYTES bytes): $name"
+                continue
+            }
+            if (totalBytes + entry.sizeBytes > SCRATCH_APK_KEYS_MAX_TOTAL_BYTES) {
+                warnings += "apk public keys copy stopped: total size limit reached"
+                limitWarned = true
+                break
+            }
+            val copiedOk = copySafeRegularFileIfPresent(
+                sourceRootfs = sourceRootfs,
+                sourceRel = "$srcDir/$name",
+                destRoot = layout.etcRootDir,
+                destRel = "etc/apk/keys/$name",
+                maxBytes = SCRATCH_APK_KEY_MAX_BYTES,
+                warnings = warnings,
+                label = "etc/apk/keys/$name",
+                fileMode = SCRATCH_ETC_FILE_MODE,
+            )
+            if (copiedOk) {
+                seenNames += name
+                copied++
+                totalBytes += entry.sizeBytes
+            }
+        }
+    }
 }
 
 private fun writeScratchEtcText(layout: ScratchDirLayout, relPath: String, content: String) {

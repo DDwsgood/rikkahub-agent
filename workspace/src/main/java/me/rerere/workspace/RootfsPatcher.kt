@@ -10,7 +10,15 @@ import java.util.UUID
 
 class RootfsPatcher {
     fun patch(linuxDir: File, options: RootfsPatchOptions = RootfsPatchOptions()) = synchronized(patchLock) {
-        if (!File(linuxDir, "etc").isDirectory) return@synchronized
+        // Fail closed when /etc is missing, a symlink, or not a directory: silently returning
+        // would leave an unpatched/DNS-less rootfs (and hid missing private overlay dirs).
+        val etcAttrs = try {
+            WorkspaceSafeFiles.statEntryNoFollow(linuxDir, "etc", "/etc")
+        } catch (e: NoSuchFileException) {
+            throw IllegalArgumentException("Rootfs /etc is missing; refusing to patch: ${linuxDir.name}", e)
+        }
+        require(!etcAttrs.isSymbolicLink) { "Rootfs /etc is a symbolic link; refusing to patch" }
+        require(etcAttrs.isDirectory) { "Rootfs /etc is not a directory: ${linuxDir.name}" }
         // PRoot runs under the app UID. Never chmod a guest-controlled pathname.
         // 客机 /tmp 由 ProotShellRunner/TerminalSession 绑定到应用私有的 <workspace>/tmp/guest,
         // 启动清理也只清 rootfs tmp/var/tmp 内容而不重建 0777; 故不移植上游对 rootfs tmp 的

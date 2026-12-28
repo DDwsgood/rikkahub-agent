@@ -218,6 +218,82 @@ class OwnedTurnStopDecisionTest {
     }
 
     @Test
+    fun `unhydrated restart empty session cleanup is allowed but never overrides live job protection`() {
+        assertTrue(
+            isUnhydratedRestartEmptySession(
+                hydrated = false,
+                messageCount = 0,
+                currentJob = null,
+                activeJobCount = 0,
+                activeTurnOwnerToken = null,
+            )
+        )
+        assertFalse(
+            isUnhydratedRestartEmptySession(
+                hydrated = true,
+                messageCount = 0,
+                currentJob = null,
+                activeJobCount = 0,
+                activeTurnOwnerToken = null,
+            )
+        )
+        assertFalse(
+            isUnhydratedRestartEmptySession(
+                hydrated = false,
+                messageCount = 1,
+                currentJob = null,
+                activeJobCount = 0,
+                activeTurnOwnerToken = null,
+            )
+        )
+        val phoneJob = Job()
+        assertFalse(
+            isUnhydratedRestartEmptySession(
+                hydrated = false,
+                messageCount = 0,
+                currentJob = phoneJob,
+                activeJobCount = 1,
+                activeTurnOwnerToken = null,
+            )
+        )
+        assertFalse(
+            isUnhydratedRestartEmptySession(
+                hydrated = false,
+                messageCount = 0,
+                currentJob = null,
+                activeJobCount = 0,
+                activeTurnOwnerToken = "task:live",
+            )
+        )
+        assertTrue(
+            "unhydrated MAIN_BOT session with no job allows post-restart /stop pending cleanup",
+            shouldStopOwnedConversation(
+                conversationId = MAIN_BOT_CONVERSATION_ID,
+                ownedJob = null,
+                currentJob = null,
+                activeTurnOrigin = ChatService.TurnOrigin.APP,
+                activeTurnTelegramChatId = null,
+                requestingTelegramChatId = 101L,
+                activeTurnOwnerToken = null,
+                allowUnhydratedRestartPendingCleanup = true,
+            )
+        )
+        assertFalse(
+            "restart cleanup flag must never stop a live phone job",
+            shouldStopOwnedConversation(
+                conversationId = MAIN_BOT_CONVERSATION_ID,
+                ownedJob = Job(),
+                currentJob = phoneJob,
+                activeTurnOrigin = ChatService.TurnOrigin.APP,
+                activeTurnTelegramChatId = null,
+                requestingTelegramChatId = 101L,
+                activeTurnOwnerToken = null,
+                allowUnhydratedRestartPendingCleanup = true,
+            )
+        )
+    }
+
+    @Test
     fun `current job belonging to another Telegram chat or phone is protected`() {
         val foreignJob = Job()
         val ownedJob = Job()

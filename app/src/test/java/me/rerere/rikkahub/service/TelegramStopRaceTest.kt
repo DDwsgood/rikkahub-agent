@@ -189,6 +189,187 @@ class TelegramStopRaceTest {
     }
 
     @Test
+    fun `stop preserves new same-chat turn registered after snapshot with a new owner token`() = runBlocking {
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.Unconfined)
+        val id = Uuid.random()
+        val session = ConversationSession(id, pendingConversation(id), scope, {})
+        try {
+            val chatId = 101L
+            session.activeTurnOwnerToken = telegramTurnOwnerToken(chatId)
+            session.activeTurnOrigin = ChatService.TurnOrigin.TELEGRAM
+            session.activeTurnTelegramChatId = chatId
+            val convMutex = Mutex()
+            val releaseInitial = CompletableDeferred<Unit>()
+            val initialJob = blockingInitialJob(scope, releaseInitial)
+            session.setJob(initialJob)
+
+            var cleanupCalls = 0
+            var outcome: StopGenerationCoreOutcome? = null
+            val stop = scope.launch {
+                outcome = stopGenerationCore(
+                    session = session,
+                    conversationId = MAIN_BOT_CONVERSATION_ID,
+                    convMutex = convMutex,
+                    telegramOwnedStop = TelegramOwnedTurnStopRequest(chatId, initialJob),
+                    activeSession = { session },
+                    cleanupPendingTools = { cleanupCalls++ },
+                )
+            }
+            while (!initialJob.isCancelled) kotlinx.coroutines.yield()
+
+            // Same chat starts a fresh turn with a new per-turn token after the stop snapshot.
+            val newToken = telegramTurnOwnerToken(chatId)
+            val newJob = scope.launch(start = CoroutineStart.LAZY) { awaitCancellation() }
+            session.activeTurnOwnerToken = newToken
+            session.activeTurnOrigin = ChatService.TurnOrigin.TELEGRAM
+            session.activeTurnTelegramChatId = chatId
+            session.setJob(newJob, cancelPrevious = false)
+            releaseInitial.complete(Unit)
+            stop.join()
+
+            assertTrue("new same-chat turn must survive the stale stop", newJob.isActive)
+            assertFalse("new same-chat turn must not be cancelled", newJob.isCancelled)
+            assertEquals("stale stop must not clean up the new turn's pending tools", 0, cleanupCalls)
+            assertFalse("stop did own the snapshot turn", outcome?.ownershipDenied == true)
+        } finally {
+            session.cleanup()
+            scope.cancel()
+        }
+    }
+
+    @Test
+    fun `expected owner token stop cancels late resume job with unchanged token`() = runBlocking {
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.Unconfined)
+        val id = Uuid.random()
+        val session = ConversationSession(id, pendingConversation(id), scope, {})
+        try {
+            val token = telegramTurnOwnerToken(101L)
+            session.activeTurnOwnerToken = token
+            session.activeTurnOrigin = ChatService.TurnOrigin.TELEGRAM
+            session.activeTurnTelegramChatId = 101L
+            val convMutex = Mutex()
+            val releaseInitial = CompletableDeferred<Unit>()
+            val initialJob = blockingInitialJob(scope, releaseInitial)
+            session.setJob(initialJob)
+
+            var cleanupCalls = 0
+            var outcome: StopGenerationCoreOutcome? = null
+            val stop = scope.launch {
+                outcome = stopGenerationCore(
+                    session = session,
+                    conversationId = MAIN_BOT_CONVERSATION_ID,
+                    convMutex = convMutex,
+                    expectedTurnOwnerToken = token,
+                    activeSession = { session },
+                    cleanupPendingTools = { cleanupCalls++ },
+                )
+            }
+            while (!initialJob.isCancelled) kotlinx.coroutines.yield()
+
+            // Approval-resume keeps the same turn owner token and registers a late job.
+            val resumeJob = scope.launch(start = CoroutineStart.LAZY) { awaitCancellation() }
+            session.setJob(resumeJob, cancelPrevious = false)
+            releaseInitial.complete(Unit)
+            stop.join()
+
+            assertTrue("same-token approval-resume job must be cancelled", resumeJob.isCancelled)
+            assertEquals("same-token pending cleanup must still run", 1, cleanupCalls)
+            assertFalse("stop owns the unchanged token turn", outcome?.ownershipDenied == true)
+        } finally {
+            session.cleanup()
+            scope.cancel()
+        }
+    }
+
+    @Test
+    fun `owner scoped stop cleans idle owned pending turn without active job`() = runBlocking {
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.Unconfined)
+        val id = Uuid.random()
+        val session = ConversationSession(id, pendingConversation(id), scope, {})
+        try {
+            val chatId = 101L
+            session.hydrated = true
+            session.activeTurnOwnerToken = telegramTurnOwnerToken(chatId)
+            session.activeTurnOrigin = ChatService.TurnOrigin.TELEGRAM
+            session.activeTurnTelegramChatId = chatId
+            var cleanupCalls = 0
+            val outcome = stopGenerationCore(
+                session = session,
+                conversationId = MAIN_BOT_CONVERSATION_ID,
+                convMutex = Mutex(),
+                telegramOwnedStop = TelegramOwnedTurnStopRequest(chatId, null),
+                activeSession = { session },
+                cleanupPendingTools = { active ->
+                    cleanupCalls++
+                    active.state.value = cancelPendingToolsByUser(active.state.value)
+                },
+            )
+            assertFalse("idle owned Telegram pending turn must be stoppable", outcome.ownershipDenied)
+            assertEquals(1, cleanupCalls)
+            val tool = session.state.value.currentMessages.single()
+                .parts.filterIsInstance<UIMessagePart.Tool>()
+                .single()
+            assertTrue("pending tool must be cancelled by stop cleanup", tool.isExecuted)
+            assertFalse(tool.isPending)
+        } finally {
+            session.cleanup()
+            scope.cancel()
+        }
+    }
+
+    @Test
+    fun `owner scoped stop protects idle phone pending turn on shared main bot`() = runBlocking {
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.Unconfined)
+        val id = Uuid.random()
+        val session = ConversationSession(id, pendingConversation(id), scope, {})
+        try {
+            session.hydrated = true
+            session.activeTurnOrigin = ChatService.TurnOrigin.APP
+            session.activeTurnTelegramChatId = null
+            session.activeTurnOwnerToken = null
+            var cleanupCalls = 0
+            val outcome = stopGenerationCore(
+                session = session,
+                conversationId = MAIN_BOT_CONVERSATION_ID,
+                convMutex = Mutex(),
+                telegramOwnedStop = TelegramOwnedTurnStopRequest(101L, null),
+                activeSession = { session },
+                cleanupPendingTools = { cleanupCalls++ },
+            )
+            assertTrue("phone-owned idle pending turn must be denied", outcome.ownershipDenied)
+            assertEquals(0, cleanupCalls)
+        } finally {
+            session.cleanup()
+            scope.cancel()
+        }
+    }
+
+    @Test
+    fun `unhydrated empty main bot session allows restart stop pending cleanup`() = runBlocking {
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.Unconfined)
+        val id = Uuid.random()
+        // Post-restart state: no in-memory session content yet, no job, no owner token.
+        val session = ConversationSession(id, Conversation.ofId(id), scope, {})
+        try {
+            assertFalse(session.hydrated)
+            var cleanupCalls = 0
+            val outcome = stopGenerationCore(
+                session = session,
+                conversationId = MAIN_BOT_CONVERSATION_ID,
+                convMutex = Mutex(),
+                telegramOwnedStop = TelegramOwnedTurnStopRequest(101L, null),
+                activeSession = { session },
+                cleanupPendingTools = { cleanupCalls++ },
+            )
+            assertFalse("restart MAIN_BOT /stop must hydrate and clean pending tools", outcome.ownershipDenied)
+            assertEquals(1, cleanupCalls)
+        } finally {
+            session.cleanup()
+            scope.cancel()
+        }
+    }
+
+    @Test
     fun `cancelResumeJobWhenDisallowed cancels published job after shutdown`() = runBlocking {
         val scope = CoroutineScope(SupervisorJob() + Dispatchers.Unconfined)
         val id = Uuid.random()

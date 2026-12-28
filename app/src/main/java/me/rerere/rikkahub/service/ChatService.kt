@@ -654,6 +654,25 @@ internal fun shouldStopGenerationForOwner(
 ): Boolean = expectedTurnOwnerToken == null || expectedTurnOwnerToken == currentTurnOwnerToken
 
 /**
+ * True for a fresh, completely empty in-memory session that has not been hydrated from disk yet
+ * (e.g. the first Telegram `/stop` after a process restart). Such a session cannot own a live
+ * phone/task job, so MAIN_BOT owner-scoped stop may hydrate it just to cancel persisted Pending
+ * tools. Once hydrated or once any job/token exists this returns false and the normal ownership
+ * rules protect phone/other-chat turns.
+ */
+internal fun isUnhydratedRestartEmptySession(
+    hydrated: Boolean,
+    messageCount: Int,
+    currentJob: Job?,
+    activeJobCount: Int,
+    activeTurnOwnerToken: String?,
+): Boolean = !hydrated &&
+    messageCount == 0 &&
+    currentJob == null &&
+    activeJobCount == 0 &&
+    activeTurnOwnerToken == null
+
+/**
  * Whether stopping [conversationId] on behalf of a Telegram chat owns the whole shared session.
  * For MAIN_BOT_CONVERSATION_ID, ownership is anchored on the per-turn Telegram owner token
  * (stamped synchronously with the job) so a phone/other-chat turn can never be mistaken for a
@@ -691,6 +710,7 @@ internal fun shouldStopOwnedConversation(
     activeTurnTelegramChatId: Long?,
     requestingTelegramChatId: Long?,
     activeTurnOwnerToken: String? = null,
+    allowUnhydratedRestartPendingCleanup: Boolean = false,
 ): Boolean {
     if (conversationId != MAIN_BOT_CONVERSATION_ID) return true
     if (ownedJob != null && currentJob === ownedJob) return true
@@ -707,6 +727,7 @@ internal fun shouldStopOwnedConversation(
         // possibly stale activeTurnOrigin/activeTurnTelegramChatId pair from an older Telegram
         // turn to cancel it.
         if (currentJob != null) return false
+        if (allowUnhydratedRestartPendingCleanup) return true
         if (activeTurnOrigin != ChatService.TurnOrigin.TELEGRAM) return false
         return activeTurnTelegramChatId == null || activeTurnTelegramChatId == requestingTelegramChatId
     }
@@ -741,7 +762,14 @@ internal suspend fun stopGenerationCore(
     cleanupPendingTools: suspend (ConversationSession) -> Unit,
 ): StopGenerationCoreOutcome {
     val ownerScoped = expectedTurnOwnerToken != null || telegramOwnedStop != null
-    val (stoppedGeneration, jobs) = synchronized(session) {
+    val (stoppedGeneration, stoppedOwnerToken, jobs) = synchronized(session) {
+        val unhydratedRestart = isUnhydratedRestartEmptySession(
+            hydrated = session.hydrated,
+            messageCount = session.state.value.messageNodes.size,
+            currentJob = session.getJob(),
+            activeJobCount = session.activeGenerationJobs().size,
+            activeTurnOwnerToken = session.activeTurnOwnerToken,
+        )
         if (!shouldStopGenerationForOwner(expectedTurnOwnerToken, session.activeTurnOwnerToken)) {
             return StopGenerationCoreOutcome(ownershipDenied = true, allJoined = true)
         }
@@ -753,12 +781,13 @@ internal suspend fun stopGenerationCore(
                 activeTurnTelegramChatId = session.activeTurnTelegramChatId,
                 requestingTelegramChatId = telegramOwnedStop.requestingTelegramChatId,
                 activeTurnOwnerToken = session.activeTurnOwnerToken,
+                allowUnhydratedRestartPendingCleanup = unhydratedRestart,
             )
         ) {
             return StopGenerationCoreOutcome(ownershipDenied = true, allJoined = true)
         }
         session.messageQueue.pause()
-        session.generationNumber to session.cancelJobs()
+        Triple(session.generationNumber, session.activeTurnOwnerToken, session.cancelJobs())
     }
     var allJoined = true
     if (jobs.isNotEmpty()) {
@@ -782,6 +811,13 @@ internal suspend fun stopGenerationCore(
     convMutex.withLock {
         val active = activeSession() ?: return@withLock
         val ownedNow = synchronized(active) {
+            val unhydratedRestartNow = isUnhydratedRestartEmptySession(
+                hydrated = active.hydrated,
+                messageCount = active.state.value.messageNodes.size,
+                currentJob = active.getJob(),
+                activeJobCount = active.activeGenerationJobs().size,
+                activeTurnOwnerToken = active.activeTurnOwnerToken,
+            )
             when {
                 telegramOwnedStop != null -> shouldStopOwnedConversation(
                     conversationId = conversationId,
@@ -791,6 +827,7 @@ internal suspend fun stopGenerationCore(
                     activeTurnTelegramChatId = active.activeTurnTelegramChatId,
                     requestingTelegramChatId = telegramOwnedStop.requestingTelegramChatId,
                     activeTurnOwnerToken = active.activeTurnOwnerToken,
+                    allowUnhydratedRestartPendingCleanup = unhydratedRestartNow,
                 )
                 expectedTurnOwnerToken != null ->
                     shouldStopGenerationForOwner(expectedTurnOwnerToken, active.activeTurnOwnerToken)
@@ -807,6 +844,12 @@ internal suspend fun stopGenerationCore(
             return@withLock
         }
         if (ownerScoped) {
+            if (active !== session || active.activeTurnOwnerToken != stoppedOwnerToken) {
+                // A newer turn (even from the same chat, with a fresh per-turn owner token) was
+                // started after the snapshot. Stop already cancelled the snapshot turn; never
+                // let its late pass cancel or clean up the newer turn.
+                return@withLock
+            }
             val cancelledNow = synchronized(active) { active.cancelJobs() }
             lateJobs = cancelledNow.filter { it !in jobs && !it.isCompleted }
         }
@@ -7285,6 +7328,13 @@ class ChatService(
                     activeTurnTelegramChatId = existingSession.activeTurnTelegramChatId,
                     requestingTelegramChatId = telegramOwnedStop.requestingTelegramChatId,
                     activeTurnOwnerToken = existingSession.activeTurnOwnerToken,
+                    allowUnhydratedRestartPendingCleanup = isUnhydratedRestartEmptySession(
+                        hydrated = existingSession.hydrated,
+                        messageCount = existingSession.state.value.messageNodes.size,
+                        currentJob = existingSession.getJob(),
+                        activeJobCount = existingSession.activeGenerationJobs().size,
+                        activeTurnOwnerToken = existingSession.activeTurnOwnerToken,
+                    ),
                 )
             }
             if (!owned) return StopGenerationCoreOutcome(ownershipDenied = true, allJoined = true)
@@ -7359,6 +7409,13 @@ class ChatService(
                 activeTurnTelegramChatId = session.activeTurnTelegramChatId,
                 requestingTelegramChatId = requestingTelegramChatId,
                 activeTurnOwnerToken = session.activeTurnOwnerToken,
+                allowUnhydratedRestartPendingCleanup = isUnhydratedRestartEmptySession(
+                    hydrated = session.hydrated,
+                    messageCount = session.state.value.messageNodes.size,
+                    currentJob = session.getJob(),
+                    activeJobCount = session.activeGenerationJobs().size,
+                    activeTurnOwnerToken = session.activeTurnOwnerToken,
+                ),
             )
         }
         if (!owned) {

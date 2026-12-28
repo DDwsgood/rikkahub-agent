@@ -1,6 +1,7 @@
 package me.rerere.rikkahub.data.sync
 
 import android.content.Context
+import android.util.Log
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
@@ -151,9 +152,9 @@ class BackupManager(
                     writer.writeBytes("settings.json", encoded, limits.maxSettingsBytes)
                 }
                 if (includeDatabase) {
-                    val db = requireNotNull(database) { "Database is unavailable for backup" }
+                    requireNotNull(database) { "Database is unavailable for backup" }
                     val snapshot = File(staging, SQLiteConfiguration.DATABASE_NAME)
-                    DatabaseBackup.createSnapshot(db.openHelper.writableDatabase, snapshot)
+                    createDatabaseSnapshot(snapshot)
                     writer.writeFile(DatabaseBackup.ARCHIVE_DATABASE, snapshot)
                 }
                 if (includeFiles) {
@@ -185,6 +186,59 @@ class BackupManager(
             throw e
         } finally {
             WorkspaceSafeFiles.deleteRecursivelyNoFollow(staging)
+        }
+    }
+
+    private fun createDatabaseSnapshot(destination: File) {
+        val db = requireNotNull(database) { "Database is unavailable for backup" }
+        try {
+            DatabaseBackup.createSnapshot(db.openHelper.writableDatabase, destination)
+        } catch (e: Exception) {
+            // Migration failure / downgrade install can make Room unable to open the live
+            // database, yet the file on disk is still the last complete data. Fall back to a
+            // read-only file snapshot so Safe Mode can still export the database.
+            runCatching { Log.w(TAG, "Room snapshot failed, falling back to database file", e) }
+            check(!destination.exists() || destination.delete()) { "Cannot remove partial snapshot" }
+            try {
+                DatabaseBackup.createFileSnapshot(
+                    context,
+                    context.getDatabasePath(SQLiteConfiguration.DATABASE_NAME),
+                    destination,
+                )
+            } catch (fallback: Exception) {
+                e.addSuppressed(fallback)
+                throw e
+            }
+        }
+    }
+
+    /**
+     * Stages a single raw SQLite database file through the same validation, migration,
+     * reconciliation and rollback pipeline as a backup archive. The source file is never
+     * modified and live data is untouched until [applyPendingRestore] runs on next startup.
+     */
+    suspend fun stageDatabaseRestore(databaseFile: File) = withContext(Dispatchers.IO) {
+        require(databaseFile.isFile && databaseFile.length() > 0) {
+            "Database file is missing or empty"
+        }
+        require(!Files.isSymbolicLink(databaseFile.toPath())) {
+            "Database file must not be a symbolic link"
+        }
+        val archive = File.createTempFile("restore_db_", ".zip", context.cacheDir)
+        try {
+            ZipOutputStream(FileOutputStream(archive)).use { zip ->
+                zip.putNextEntry(ZipEntry(DatabaseBackup.ARCHIVE_DATABASE))
+                databaseFile.inputStream().use { input -> input.copyTo(zip) }
+                zip.closeEntry()
+            }
+            stageRestore(
+                archive = archive,
+                includeDatabase = true,
+                includeFiles = false,
+                includeSettings = false,
+            )
+        } finally {
+            archive.delete()
         }
     }
 
@@ -242,6 +296,8 @@ class BackupManager(
         }
 
     companion object {
+        private const val TAG = "BackupManager"
+
         /**
          * Validates and normalizes the staged settings.json using the caller's zip limits
          * (never a hardcoded default). Persists the migrated value once, including generated

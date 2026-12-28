@@ -91,6 +91,7 @@ import me.rerere.tts.provider.TTSProviderSetting
 import org.koin.core.component.KoinComponent
 import org.koin.core.component.get
 import java.io.File
+import java.io.FileInputStream
 import java.io.FileOutputStream
 import java.nio.file.Files
 import java.nio.file.StandardCopyOption
@@ -403,6 +404,38 @@ class SettingsStore internal constructor(
         val PROOT_SETUP_COMPLETED = booleanPreferencesKey("proot_setup_completed")
         val TELEGRAM_UNIFIED_MAIN_THREAD = booleanPreferencesKey("telegram_unified_main_thread")
         val CRON_PROACTIVE_BRIEFING_ONLY = booleanPreferencesKey("cron_proactive_briefing_only")
+
+        /**
+         * Threshold above which a raw persisted string field is treated as oversized in Safe Mode.
+         * Normal usage never approaches this; at this size decoding/encoding the whole Settings JSON
+         * can run the process out of memory.
+         */
+        const val LARGE_SETTINGS_FIELD_MIN_CHARS = 5_000_000
+
+        /**
+         * String-valued settings keys that Safe Mode may inspect and reset. Kept as an explicit
+         * allow-list so raw key-level recovery only touches known settings fields.
+         */
+        internal val STORED_SETTINGS_FIELDS: List<Preferences.Key<String>> = listOf(
+            THEME_ID, CUSTOM_THEMES, DISPLAY_SETTING, NETWORK_SETTING,
+            FAVORITE_MODELS, SELECT_MODEL, FAST_MODEL, DEEP_MODEL,
+            FAST_MODEL_REASONING_LEVEL, DEEP_MODEL_REASONING_LEVEL, DEFAULT_CHAT_REASONING,
+            MODEL_REASONING_LEVELS, RECENT_CHAT_MODELS, TRANSLATE_MODEL, SUGGESTION_MODEL,
+            LEGACY_APPROVAL_DECISION_MODEL, IMAGE_GENERATION_MODEL, TITLE_PROMPT,
+            TRANSLATION_PROMPT, SUGGESTION_PROMPT, OCR_MODEL, OCR_PROMPT, COMPRESS_MODEL,
+            COMPRESS_PROMPT, CONTEXT_ARCHIVE, AUTO_COMPACTION_THRESHOLD_MODE,
+            PROVIDERS, DELETED_BUILTIN_PROVIDER_IDS, DELETED_BUNDLED_SKILLS,
+            AUTO_ENABLED_DEFAULT_SKILLS, SELECT_ASSISTANT, ASSISTANTS, ASSISTANT_TAGS,
+            SEARCH_SERVICES, SEARCH_COMMON, MCP_SERVERS, SUB_AGENTS, WEBDAV_CONFIG, S3_CONFIG,
+            TTS_PROVIDERS, SELECTED_TTS_PROVIDER, ASR_PROVIDERS, SELECTED_ASR_PROVIDER,
+            WEB_SERVER_ACCESS_PASSWORD, AI_LOG_LEVEL, MODE_INJECTIONS, LOREBOOKS,
+            QUICK_MESSAGES, BACKUP_REMINDER_CONFIG, INITIAL_EXPOSED_TOOLS, BOT_NAME,
+            BOT_SOUL_PROMPT, ENABLED_CAPABILITY_PACKS,
+        )
+
+        /** Raw DataStore file for settings, used by Safe Mode export even when it cannot decode. */
+        internal fun preferencesFile(context: Context): File =
+            context.preferencesDataStoreFile(SETTINGS_STORE_NAME)
 
         /** Core fields every serialized Settings backup (current or legacy) contains. Used
          *  to reject empty/dummy documents now that `init` is carried as a verifiable JSON
@@ -1135,6 +1168,81 @@ class SettingsStore internal constructor(
                     markSettingsFailed(failure, retryable = false)
                     throw failure
                 }
+            }
+        }
+    }
+
+    /**
+     * Raw persisted string fields whose stored length is at least [minChars], largest first.
+     *
+     * Reads only `Preferences` string lengths and never decodes [Settings], so Safe Mode can find
+     * data that would run the process out of memory while decoding/encoding the full settings JSON.
+     * Read failures (corruption, transient IO) emit an empty list instead of crashing the UI.
+     */
+    fun largeStoredFieldsFlow(minChars: Int): Flow<List<Pair<String, Int>>> {
+        val store = dataStore ?: return flow { emit(emptyList<Pair<String, Int>>()) }
+        return store.data
+            .map { preferences ->
+                STORED_SETTINGS_FIELDS
+                    .mapNotNull { key ->
+                        preferences[key]?.let { value -> key.name to value.length }
+                    }
+                    .filter { (_, chars) -> chars >= minChars }
+                    .sortedWith(compareByDescending<Pair<String, Int>> { it.second }.thenBy { it.first })
+            }
+            .distinctUntilChanged()
+            .catch { exception ->
+                if (exception is CancellationException) throw exception
+                runCatching { Log.w(TAG, "Failed to inspect stored settings fields", exception) }
+                emit(emptyList<Pair<String, Int>>())
+            }
+    }
+
+    /**
+     * Resets one stored string settings field to its default by removing only its raw DataStore
+     * key. Does not decode or re-encode the whole [Settings] document, avoiding the OOM loop that
+     * oversized fields cause. Before mutating, the raw settings file is copied to
+     * [corruptedSettingsDir] so clearing is never a silent loss. Unknown keys are a no-op.
+     */
+    suspend fun resetStoredField(keyName: String) {
+        val key = STORED_SETTINGS_FIELDS.firstOrNull { it.name == keyName } ?: return
+        transformLock.withLock {
+            AppStartupGate.awaitReady()
+            val store = dataStore ?: error("Settings DataStore is unavailable")
+            preserveSettingsFileBeforeReset()
+            store.edit { preferences ->
+                preferences.remove(key)
+            }
+        }
+        if (settingsCollectorJob?.isActive != true) {
+            startSettingsCollectorIfNeeded()
+        }
+    }
+
+    private suspend fun preserveSettingsFileBeforeReset() {
+        val file = settingsFile ?: return
+        if (!file.isFile) return
+        val root = corruptedSettingsDir ?: File(file.parentFile, "settings-recovery")
+        withContext(NonCancellable + Dispatchers.IO) {
+            val backupDir = File(
+                root,
+                "pre-reset-${System.currentTimeMillis()}-${Uuid.random().toString().take(8)}",
+            )
+            check(backupDir.isDirectory || backupDir.mkdirs()) {
+                "Cannot create settings backup directory"
+            }
+            val backupFile = File(backupDir, file.name)
+            try {
+                FileInputStream(file).use { input ->
+                    FileOutputStream(backupFile).use { output ->
+                        input.copyTo(output)
+                        output.fd.sync()
+                    }
+                }
+            } catch (t: Throwable) {
+                backupFile.delete()
+                backupDir.delete()
+                throw IllegalStateException("Cannot preserve settings file before reset", t)
             }
         }
     }

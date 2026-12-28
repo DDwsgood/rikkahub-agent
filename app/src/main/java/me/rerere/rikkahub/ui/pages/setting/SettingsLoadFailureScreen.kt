@@ -1,5 +1,8 @@
 package me.rerere.rikkahub.ui.pages.setting
 
+import android.content.Intent
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.fillMaxSize
@@ -8,6 +11,7 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.material3.Button
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
@@ -18,14 +22,20 @@ import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.unit.dp
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.launch
 import me.rerere.rikkahub.R
 import me.rerere.rikkahub.data.datastore.SettingsLoadState
 import me.rerere.rikkahub.data.datastore.SettingsStore
+import me.rerere.rikkahub.data.sync.SafeModeRecovery
+import me.rerere.rikkahub.ui.activity.SafeModeActivity
 import org.koin.compose.koinInject
+import java.time.LocalDateTime
+import java.time.format.DateTimeFormatter
 
 /**
  * Blocking, explicit recovery entry shown only when settings terminally failed to load.
@@ -39,8 +49,34 @@ fun SettingsLoadFailureScreen(
 ) {
     val localScope = rememberCoroutineScope()
     val scope = recoveryScope ?: localScope
+    val context = LocalContext.current
     var working by remember { mutableStateOf(false) }
+    var exporting by remember { mutableStateOf(false) }
     var errorMessage by remember { mutableStateOf<String?>(null) }
+    var infoMessage by remember { mutableStateOf<String?>(null) }
+    val exportSettingsLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.CreateDocument("application/octet-stream")
+    ) { uri ->
+        if (uri == null) return@rememberLauncherForActivityResult
+        exporting = true
+        errorMessage = null
+        infoMessage = null
+        scope.launch {
+            try {
+                SafeModeRecovery.exportRawSettingsToUri(context, uri)
+                infoMessage = context.getString(R.string.safe_mode_settings_export_success)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (t: Throwable) {
+                errorMessage = context.getString(
+                    R.string.safe_mode_settings_export_failed,
+                    t.message ?: t::class.java.simpleName,
+                )
+            } finally {
+                exporting = false
+            }
+        }
+    }
 
     Scaffold { padding ->
         Column(
@@ -62,6 +98,13 @@ fun SettingsLoadFailureScreen(
                 ),
                 style = MaterialTheme.typography.bodyMedium,
             )
+            infoMessage?.let { message ->
+                Text(
+                    text = message,
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+            }
             errorMessage?.let { message ->
                 Text(
                     text = stringResource(R.string.settings_load_recovery_failed, message),
@@ -80,6 +123,7 @@ fun SettingsLoadFailureScreen(
                     onClick = {
                         working = true
                         errorMessage = null
+                        infoMessage = null
                         scope.launch {
                             val result = if (state.corrupted) {
                                 settingsStore.recoverCorruptedSettings()
@@ -92,6 +136,7 @@ fun SettingsLoadFailureScreen(
                             working = false
                         }
                     },
+                    enabled = !exporting,
                     modifier = Modifier.fillMaxWidth(),
                 ) {
                     Text(
@@ -100,6 +145,31 @@ fun SettingsLoadFailureScreen(
                             else R.string.settings_load_retry
                         )
                     )
+                }
+                OutlinedButton(
+                    onClick = {
+                        val timestamp = LocalDateTime.now()
+                            .format(DateTimeFormatter.ofPattern("yyyyMMdd_HHmmss"))
+                        exportSettingsLauncher.launch("rikkahub_settings_$timestamp.preferences_pb")
+                    },
+                    enabled = !exporting,
+                    modifier = Modifier.fillMaxWidth(),
+                ) {
+                    Text(
+                        stringResource(
+                            if (exporting) R.string.backup_page_exporting
+                            else R.string.settings_load_export_settings
+                        )
+                    )
+                }
+                OutlinedButton(
+                    onClick = {
+                        context.startActivity(Intent(context, SafeModeActivity::class.java))
+                    },
+                    enabled = !exporting,
+                    modifier = Modifier.fillMaxWidth(),
+                ) {
+                    Text(stringResource(R.string.settings_load_open_safe_mode))
                 }
             }
         }

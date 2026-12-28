@@ -12,6 +12,7 @@ import me.rerere.rikkahub.data.db.fts.MESSAGE_FTS_CREATE_SQL
 import me.rerere.rikkahub.data.db.fts.classifyOnlyFtsCorruption
 import me.rerere.rikkahub.data.files.FileFolders
 import java.io.File
+import java.nio.file.Files
 
 private const val TAG = "DatabaseBackup"
 
@@ -19,6 +20,7 @@ internal object DatabaseBackup {
     const val ARCHIVE_DATABASE = "rikka_hub.db"
     const val WAL = "rikka_hub-wal"
     const val SHM = "rikka_hub-shm"
+    const val JOURNAL = "rikka_hub-journal"
 
     /**
      * Log only: never throw from the error handler (requery's open cleanup only catches
@@ -39,6 +41,39 @@ internal object DatabaseBackup {
     fun createSnapshot(database: SupportSQLiteDatabase, destination: File) {
         check(!destination.exists()) { "Backup snapshot already exists" }
         database.execSQL("VACUUM main INTO ?", arrayOf(destination.absolutePath))
+    }
+
+    /**
+     * Takes a consistent, standalone snapshot directly from the database file without opening
+     * Room. Used when Room cannot open the live database (migration failure, downgrade install)
+     * and by Safe Mode export. Opens the source read-only and preserves its schema version and
+     * committed WAL contents; the source files are never modified. If SQLite cannot open or
+     * vacuum the file (for example because the file is corrupt), no partial destination is left.
+     */
+    fun createFileSnapshot(context: Context, databaseFile: File, destination: File) {
+        check(!destination.exists()) { "Backup snapshot already exists" }
+        require(databaseFile.isFile) { "Database file not found" }
+        require(!Files.isSymbolicLink(databaseFile.toPath())) {
+            "Database file must not be a symbolic link"
+        }
+        destination.parentFile?.let { parent ->
+            check(parent.isDirectory || parent.mkdirs()) { "Cannot create snapshot directory" }
+        }
+        val configuration = SQLiteConfiguration.configure(
+            context,
+            SQLiteDatabaseConfiguration(databaseFile.absolutePath, SQLiteDatabase.OPEN_READONLY)
+        )
+        try {
+            SQLiteDatabase.openDatabase(configuration, null) {
+                error("Database is corrupt")
+            }.use { database ->
+                database.execSQL("VACUUM main INTO ?", arrayOf(destination.absolutePath))
+            }
+        } catch (t: Throwable) {
+            // Never leave a partial file behind; callers may fall back to a raw file copy.
+            if (destination.exists()) destination.delete()
+            throw t
+        }
     }
 
     /** Only opens the staged copy. The caller must place its matching WAL beside it first. */

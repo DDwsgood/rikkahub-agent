@@ -25,6 +25,7 @@ import me.rerere.rikkahub.data.files.SharedPrefsWebFileOwnershipStore
 import me.rerere.rikkahub.data.files.WEB_FILE_OWNERSHIP_ARCHIVE_ENTRY
 import me.rerere.rikkahub.data.files.WebFileOwnershipCodec
 import me.rerere.rikkahub.data.files.WebFileOwnershipStore
+import me.rerere.rikkahub.data.files.isExistingUploadFile
 import me.rerere.rikkahub.data.files.restoreExactSnapshot
 import me.rerere.rikkahub.utils.JsonInstant
 import java.io.ByteArrayInputStream
@@ -659,32 +660,21 @@ class BackupManager(
             }
             val ownershipStore = webFileOwnershipStore
                 ?: runCatching { SharedPrefsWebFileOwnershipStore(context) }.getOrNull()
-            val stagedSettings = restore.hasPendingSettings()
-            val stagedOwnership = restore.hasPendingOwnership()
-            val settingsSnapshot = if (stagedSettings) {
-                try {
-                    SettingsStore.captureRestoreSnapshot(context)
-                } catch (ce: kotlinx.coroutines.CancellationException) {
-                    throw ce
-                } catch (e: Exception) {
-                    // Nothing live has been touched yet; leave pending intact for a later retry.
-                    throw RestoreFailedException(e)
-                }
-            } else {
-                null
-            }
-            val ownershipSnapshot = if (stagedOwnership) {
-                try {
-                    ownershipStore?.snapshot()
-                } catch (ce: kotlinx.coroutines.CancellationException) {
-                    throw ce
-                } catch (e: Exception) {
-                    throw RestoreFailedException(e)
-                }
-            } else {
-                null
-            }
+            var settingsSnapshot: SettingsStore.Companion.SettingsRestoreSnapshot? = null
+            var ownershipSnapshot: Map<String, Uuid> = emptyMap()
+            var installedUploads: Set<String> = emptySet()
             val applied = restore.applyWithOwnership(
+                prepareInstall = { uploads ->
+                    if (restore.hasPendingSettings()) {
+                        settingsSnapshot = SettingsStore.captureRestoreSnapshot(context)
+                    }
+                    installedUploads = uploads
+                    if (uploads.isNotEmpty() || restore.hasPendingOwnership()) {
+                        ownershipSnapshot = checkNotNull(ownershipStore) {
+                            "Web file ownership store unavailable"
+                        }.snapshot()
+                    }
+                },
                 beforeCommit = beforeCommitHook ?: {
                     // Any restored database may lack FTS tables (upstream backups) or need
                     // their derived indexes rebuilt from authoritative rows. Refuse to commit
@@ -699,14 +689,18 @@ class BackupManager(
                 restoreOwnership = { ownershipJson ->
                     val store = ownershipStore
                         ?: throw IllegalStateException("Web file ownership store unavailable")
-                    val owners = WebFileOwnershipCodec.decode(json, ownershipJson)
-                    store.restoreFromBackup(owners, context.filesDir)
+                    val owners = ownershipJson?.let { WebFileOwnershipCodec.decode(json, it) }.orEmpty()
+                    val merged = (ownershipSnapshot - installedUploads) +
+                        owners.filterKeys { it in installedUploads }
+                    store.restoreExactSnapshot(
+                        merged.filterKeys { isExistingUploadFile(context.filesDir, it) }, context.filesDir,
+                    )
                 },
                 rollbackOwnership = {
                     val store = ownershipStore
                     if (store != null) {
                         store.restoreExactSnapshot(
-                            entries = ownershipSnapshot ?: emptyMap(),
+                            entries = ownershipSnapshot,
                             filesDir = context.filesDir,
                         )
                     }

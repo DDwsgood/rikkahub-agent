@@ -78,6 +78,18 @@ class TelegramInteractivePromptTest {
     }
 
     @Test
+    fun `failed follow up cannot clear a replacement prompt or cancel its tool`() = runBlocking {
+        val claimed = cleanupFailedInteractivePrompt(
+            authorized = { true },
+            claimPending = { false },
+            cleanupToken = { error("replacement token") },
+            notifyUser = { error("replacement notification") },
+            cancelPendingTool = { error("replacement tool") },
+        )
+        assertFalse(claimed)
+    }
+
+    @Test
     fun `cleanup revokes token but does not notify unauthorized actor`() = runBlocking {
         var tokenRemoved = false
         var notified = false
@@ -177,10 +189,10 @@ class TelegramInteractivePromptTest {
         var cancelled = false
         val awaitingResult = applyTelegramClarifyTextPromptResult(
             delivery = TelegramPromptDelivery.Failed(IllegalStateException("send failed")),
-            authorized = { true },
+            authorized = { !removed },
             deleteMessage = {},
             setAwaitingText = { awaiting = it },
-            removePending = { removed = true },
+            removePending = { removed = true; true },
             cleanupToken = { tokenCleaned = true },
             notifyUser = { notified = true },
             cancelPendingTool = { cancelled = true },
@@ -205,7 +217,7 @@ class TelegramInteractivePromptTest {
             authorized = { false },
             deleteMessage = { deleted = it },
             setAwaitingText = { awaiting = it },
-            removePending = { removed = true },
+            removePending = { removed = true; true },
             cleanupToken = { tokenCleaned = true },
             notifyUser = {},
             cancelPendingTool = { cancelled = true },
@@ -227,7 +239,7 @@ class TelegramInteractivePromptTest {
             authorized = { true },
             deleteMessage = {},
             setAwaitingText = { awaiting = it },
-            removePending = { removed = true },
+            removePending = { removed = true; true },
             cleanupToken = {},
             notifyUser = {},
             cancelPendingTool = {},

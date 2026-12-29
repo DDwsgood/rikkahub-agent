@@ -827,7 +827,8 @@ class TelegramBotService : Service() {
         val resumeState = runCatching { prefs.pollResumeState() }
             .onFailure { android.util.Log.w(TAG, "pollLoop: failed to load poll resume state", client.sanitizedThrowable(it)) }
             .getOrNull()
-        var offset = resumeState?.offset ?: runCatching { prefs.lastOffset() }.getOrDefault(0L)
+        // Never carry an offset across requests without its matching token fingerprint.
+        var offset = resumeState?.offset ?: 0L
         val updateIdDeduper = TelegramUpdateIdDeduper(resumeState?.recentUpdateIds.orEmpty())
         var lastTokenFingerprint: String? = resumeState?.tokenFingerprint
         android.util.Log.i(TAG, "pollLoop: starting at offset=$offset (recent_updates=${updateIdDeduper.size})")
@@ -874,16 +875,15 @@ class TelegramBotService : Service() {
                     offset = 0L
                     updateIdDeduper.clear()
                     consecutiveErrors = 0
-                    withContext(NonCancellable) {
-                        runCatching { prefs.resetPollProgress() }
-                            .onFailure { android.util.Log.w(TAG, "pollLoop: failed to persist poll reset", client.sanitizedThrowable(it)) }
-                    }
+                    // The token change already reset durable progress in the same DataStore edit.
                 }
                 lastTokenFingerprint = currentTokenFingerprint
                 refreshWakeLock()
                 try {
                     cycle++
-                    val updates = client.getUpdates(offset, 30)
+                    val updates = client.getUpdates(offset, 30, tokenOverride = cfg.token)
+                    suspend fun stillCurrent(): Boolean = prefs.current().let { it.isUsable && it.token == cfg.token }
+                    if (!stillCurrent()) continue
                     pollStallTracker.markUpdate()
                     if (cycle <= 2 || updates.isNotEmpty()) {
                         android.util.Log.i(TAG, "pollLoop: cycle=$cycle offset=$offset updates=${updates.size}")
@@ -905,7 +905,7 @@ class TelegramBotService : Service() {
                             if (updateId != null) dedupStateChanged = true
                             android.util.Log.i(TAG, "pollLoop: dispatching message ${incoming.messageId} from chat=${incoming.chatId} sender=${incoming.senderId}")
                             scope.launch {
-                                try { handleIncoming(cfg, incoming) }
+                                try { if (stillCurrent()) handleIncoming(cfg, incoming) }
                                 catch (e: Throwable) { android.util.Log.e(TAG, "handleIncoming threw for message ${incoming.messageId}", client.sanitizedThrowable(e)) }
                             }
                             continue
@@ -919,7 +919,7 @@ class TelegramBotService : Service() {
                             if (updateId != null) dedupStateChanged = true
                             android.util.Log.i(TAG, "pollLoop: dispatching callback_query ${cq.callbackQueryId} from chat=${cq.chatId} sender=${cq.senderId}")
                             scope.launch {
-                                try { handleCallbackQuery(cfg, cq) }
+                                try { if (stillCurrent()) handleCallbackQuery(cfg, cq) }
                                 catch (e: Throwable) { android.util.Log.e(TAG, "handleCallbackQuery threw for ${cq.callbackQueryId}", client.sanitizedThrowable(e)) }
                             }
                             continue
@@ -933,7 +933,7 @@ class TelegramBotService : Service() {
                             if (updateId != null) dedupStateChanged = true
                             android.util.Log.i(TAG, "pollLoop: my_chat_member chat=${mcm.chatId} newStatus=${mcm.newStatus}")
                             scope.launch {
-                                try { handleMyChatMember(mcm) }
+                                try { if (stillCurrent()) handleMyChatMember(mcm) }
                                 catch (e: Throwable) { android.util.Log.e(TAG, "handleMyChatMember threw for chat=${mcm.chatId}", client.sanitizedThrowable(e)) }
                             }
                             continue
@@ -963,7 +963,7 @@ class TelegramBotService : Service() {
                     consecutiveErrors = 0
                 } catch (e: TelegramTokenFormatException) {
                     android.util.Log.e(TAG, "pollLoop: malformed bot token; stopping", e)
-                    runCatching { prefs.update { it.copy(enabled = false) } }
+                    if (!prefs.disableIfCurrent(cfg.token)) continue
                     postTokenInvalidNotification(400, "invalid token format")
                     stopSelf(); return
                 } catch (e: TelegramApiException) {
@@ -975,7 +975,7 @@ class TelegramBotService : Service() {
                     )
                     if (e.errorCode == 401 || e.errorCode == 404) {
                         android.util.Log.w(TAG, "pollLoop: bailing out; bot token rejected (${e.errorCode})")
-                        runCatching { prefs.update { it.copy(enabled = false) } }
+                        if (!prefs.disableIfCurrent(cfg.token)) continue
                         postTokenInvalidNotification(e.errorCode, safeDescription)
                         stopSelf(); return
                     }
@@ -1391,7 +1391,7 @@ class TelegramBotService : Service() {
         // of resuming a stale generation while rejecting this message behind the held mutex.
         when (decideTelegramIncomingClarifyAction(m.chatId, m.text, clarifyPending)) {
             TelegramIncomingClarifyAction.ResolveTextAnswer -> {
-                if (tryResolveClarifyText(m.chatId, m.text)) return
+                if (tryResolveClarifyText(m)) return
             }
             TelegramIncomingClarifyAction.AbandonPendingClarify -> {
                 if (abandonClarifyForIncomingMessage(m)) return
@@ -2857,9 +2857,9 @@ class TelegramBotService : Service() {
             isResumeStillAllowed = { isCallbackResumeAllowed(chatId, epoch) },
         )
         if (!sent) {
-            clarifyPending.remove(tool.toolCallId, entry)
             cleanupFailedInteractivePrompt(
                 authorized = { isActorStillAuthorizedForConversation(m, convId, epoch) },
+                claimPending = { clarifyPending.remove(tool.toolCallId, entry) },
                 cleanupToken = { TelegramCallbackTokenRegistry.removeForToolCall(tool.toolCallId) },
                 notifyUser = {
                     client.sendMessage(chatId, CLARIFY_PROMPT_DELIVERY_FAILED_TEXT, parseMode = null)
@@ -3251,13 +3251,14 @@ class TelegramBotService : Service() {
 
     /** Consume a free-form message as the answer to a clarify question awaiting text. Returns
      *  true when consumed — the caller must NOT then treat the message as a new prompt. */
-    private suspend fun tryResolveClarifyText(chatId: Long, text: String): Boolean {
+    private suspend fun tryResolveClarifyText(m: TelegramIncomingMessage): Boolean {
+        val chatId = m.chatId
+        val text = m.text
         if (text.isBlank()) return false
         val entry = clarifyPending.values.firstOrNull { it.chatId == chatId && it.awaitingText } ?: return false
         val q = entry.questions.getOrNull(entry.currentIdx) ?: return false
         val resolveEpoch = authEpochFor(chatId)
         val allowResume = { isCallbackResumeAllowed(chatId, resolveEpoch) }
-        entry.awaitingText = false
         recordAndAdvance(
             entry = entry,
             q = q,
@@ -3265,7 +3266,7 @@ class TelegramBotService : Service() {
             authorize = {
                 clarifyPending[entry.toolCallId] === entry &&
                     allowResume() &&
-                    isChatStillAuthorizedForConversation(chatId, entry.convId)
+                    isActorStillAuthorizedForConversation(m, entry.convId, resolveEpoch)
             },
             isResumeStillAllowed = allowResume,
         )
@@ -3280,7 +3281,13 @@ class TelegramBotService : Service() {
         isResumeStillAllowed: () -> Boolean = { true },
     ) {
         if (!authorize()) return
-        entry.answers[q.id] = answer
+        synchronized(entry) {
+            if (clarifyPending[entry.toolCallId] !== entry ||
+                entry.questions.getOrNull(entry.currentIdx) !== q || entry.answers.containsKey(q.id)
+            ) return
+            entry.answers[q.id] = answer
+            entry.awaitingText = false
+        }
         // Clear the just-answered question's inline keyboard and show what was picked, so the
         // buttons don't linger looking still-tappable. Editing the text without a replyMarkup
         // removes the keyboard.
@@ -3303,9 +3310,9 @@ class TelegramBotService : Service() {
                 isResumeStillAllowed = isResumeStillAllowed,
             )
             if (!sent) {
-                clarifyPending.remove(entry.toolCallId, entry)
                 cleanupFailedInteractivePrompt(
                     authorized = authorize,
+                    claimPending = { clarifyPending.remove(entry.toolCallId, entry) },
                     cleanupToken = { TelegramCallbackTokenRegistry.removeForToolCall(entry.toolCallId) },
                     notifyUser = {
                         client.sendMessage(entry.chatId, CLARIFY_PROMPT_DELIVERY_FAILED_TEXT, parseMode = null)

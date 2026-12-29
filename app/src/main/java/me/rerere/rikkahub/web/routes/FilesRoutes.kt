@@ -16,6 +16,8 @@ import io.ktor.server.routing.post
 import io.ktor.server.routing.route
 import io.ktor.utils.io.readAvailable
 import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.Semaphore
 import kotlinx.coroutines.sync.withLock
@@ -172,12 +174,15 @@ internal suspend fun handleUploadRequest(
                         incomingBytes = part.bytes.size.toLong(),
                         usableBytes = context.filesDir.usableSpace,
                     )
-                    val entity = filesManager.saveUploadFromBytes(
-                        bytes = part.bytes,
-                        displayName = part.displayName,
-                        mimeType = part.mimeType,
-                    )
-                    savedEntities += entity
+                    currentCoroutineContext().ensureActive()
+                    val entity = withContext(NonCancellable) {
+                        filesManager.saveUploadFromBytes(
+                            bytes = part.bytes,
+                            displayName = part.displayName,
+                            mimeType = part.mimeType,
+                        ).also { savedEntities += it }
+                    }
+                    currentCoroutineContext().ensureActive()
                     webFilesAccess.claimUpload(entity.relativePath)
                     reservedBytes += part.bytes.size.toLong()
                     uploadedFiles.add(entity.toUploadedFileDto(filesManager))

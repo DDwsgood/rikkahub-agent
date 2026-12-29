@@ -155,8 +155,10 @@ class CronTurnApprovalTimeoutTest {
             tokensIn: Long,
             tokensOut: Long,
             updatedAtMs: Long,
+            runId: String?,
         ) {
             rows.computeIfPresent(conversationId) { _, old ->
+                if (old.agentRunId != runId) return@computeIfPresent old
                 old.copy(
                     tripCount = tripCount,
                     tokensIn = tokensIn,

@@ -37,6 +37,8 @@ class ConversationPrefixCache(
         val isSetupSession: Boolean = false,
     )
 
+    data class SearchCapabilities(val builtIn: Boolean, val local: Boolean, val media: Boolean)
+
     class Snapshot(
         val configKey: PrefixConfigKey,
         val pinnedDate: LocalDate,
@@ -65,23 +67,31 @@ class ConversationPrefixCache(
         var lastKnownVolatileState: String = ""
 
         private val anchoredReminders = LinkedHashMap<Uuid, MutableList<String>>()
+        private var pinnedSearch: SearchCapabilities? = null
 
         /**
          * Freezes `(stable, volatile)` on the first model call of a cache epoch so every
          * subsequent turn/step emits a byte-identical `MessageRole.SYSTEM` until idle expiry
-         * or explicit cache invalidation.
+         * or explicit cache invalidation. Changes to authorized search tools invalidate
+         * only the stable instructions, keeping volatile reminders anchored.
          */
         @Synchronized
         fun freezeOrGetSystemPrompt(
             stableBuilder: () -> String,
             volatileBuilder: () -> String,
+            search: SearchCapabilities? = null,
         ): Pair<String, String> {
             if (pinnedSystemPromptFrozen) {
+                if (search != pinnedSearch) {
+                    pinnedStableSystem = stableBuilder()
+                    pinnedSearch = search
+                }
                 return pinnedStableSystem.orEmpty() to pinnedVolatileSystem.orEmpty()
             }
             val stable = stableBuilder()
             val volatile = volatileBuilder()
             pinnedStableSystem = stable
+            pinnedSearch = search
             pinnedVolatileSystem = volatile
             lastKnownVolatileState = volatile.trim()
             pinnedSystemPromptFrozen = true

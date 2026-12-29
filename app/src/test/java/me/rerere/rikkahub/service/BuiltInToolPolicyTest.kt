@@ -1,6 +1,7 @@
 package me.rerere.rikkahub.service
 
 import kotlinx.serialization.json.JsonPrimitive
+import me.rerere.ai.core.Tool
 import me.rerere.ai.provider.BuiltInTools
 import me.rerere.ai.provider.CustomBody
 import me.rerere.ai.provider.CustomHeader
@@ -8,6 +9,7 @@ import me.rerere.ai.provider.Model
 import me.rerere.ai.provider.ProviderSetting
 import me.rerere.rikkahub.data.ai.tools.resolveEffectiveBuiltInTools
 import me.rerere.rikkahub.data.ai.tools.shouldUseExternalWebSearch
+import me.rerere.rikkahub.data.ai.tools.toolsForSearchRequest
 import me.rerere.rikkahub.data.model.Assistant
 import me.rerere.rikkahub.data.preferences.ChatPermissionMode
 import org.junit.Assert.assertEquals
@@ -77,6 +79,21 @@ class BuiltInToolPolicyTest {
                 true,
             ),
         )
+    }
+
+    @Test
+    fun `each request switches search tools with manual consent and respects local authorization`() {
+        val fallback = listOf("search_web", "search_media").map { Tool(it, "") { emptyList() } }
+        val m = model(BuiltInTools.Search)
+        val provider = ProviderSetting.Google()
+        fun request(mode: ChatPermissionMode, consent: Boolean): List<String> {
+            val builtIns = resolveEffectiveBuiltInTools(m, provider, mode, consent)
+            return toolsForSearchRequest(emptyList(), fallback, builtIns) { it != "search_media" }.map { it.name }
+        }
+        assertTrue(request(ChatPermissionMode.AUTO_REVIEW, false).isEmpty())
+        assertEquals(listOf("search_web"), request(ChatPermissionMode.MANUAL, false))
+        assertTrue(request(ChatPermissionMode.MANUAL, true).isEmpty())
+        assertEquals(listOf("search_web"), request(ChatPermissionMode.MANUAL, false))
     }
 
     @Test

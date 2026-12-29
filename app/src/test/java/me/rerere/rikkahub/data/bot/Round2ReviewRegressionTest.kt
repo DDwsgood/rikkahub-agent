@@ -660,7 +660,7 @@ class Round2ReviewRegressionTest {
         }
         override suspend fun listAwaitingTasks(): List<TaskSessionEntity> =
             rows.values.filter { it.sessionKind == "task" && it.status in setOf("awaiting_user", "awaiting_approval") }
-        override suspend fun updateProgress(conversationId: String, tripCount: Int, tokensIn: Long, tokensOut: Long, updatedAtMs: Long) {}
+        override suspend fun updateProgress(conversationId: String, tripCount: Int, tokensIn: Long, tokensOut: Long, updatedAtMs: Long, runId: String?) {}
         override suspend fun markFinished(conversationId: String, status: String, summary: String?, updatedAtMs: Long, finishedAtMs: Long) {
             rows.computeIfPresent(conversationId) { _, old -> old.copy(status = status, summary = summary, pendingRequestJson = null, updatedAtMs = updatedAtMs, finishedAtMs = finishedAtMs) }
             publish()

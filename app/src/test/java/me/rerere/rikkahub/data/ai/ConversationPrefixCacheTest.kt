@@ -35,6 +35,19 @@ class ConversationPrefixCacheTest {
     )
 
     @Test
+    fun `switching between provider and local search refreshes only stable instructions`() {
+        val snapshot = ConversationPrefixCache().getOrCreate(Uuid.random(), baseKey(), true)
+        val provider = ConversationPrefixCache.SearchCapabilities(true, false, false)
+        val local = ConversationPrefixCache.SearchCapabilities(false, true, true)
+        snapshot.freezeOrGetSystemPrompt({ "provider" }, { "initial" }, provider)
+        fun switch(search: ConversationPrefixCache.SearchCapabilities, prompt: String) =
+            snapshot.freezeOrGetSystemPrompt({ prompt }, { error("volatile state must stay pinned") }, search)
+        assertEquals("local" to "initial", switch(local, "local"))
+        assertEquals("local" to "initial", switch(local, "ignored"))
+        assertEquals("provider" to "initial", switch(provider, "provider"))
+    }
+
+    @Test
     fun `setup and memory policy changes rebuild the cached prefix`() {
         val cache = ConversationPrefixCache()
         val id = Uuid.random()

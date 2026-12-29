@@ -517,11 +517,8 @@ object WorkspaceSafeFiles {
      * metadata read directly from the open channel / pinned directory handle (never re-statting
      * by path after closing).
      *
-     * If applying or verifying [permissions] fails, the entry written by this call is removed
-     * through the pinned parent directory FD. For `CREATE_NEW` this fully rolls back the new
-     * file; for `overwrite = true` the previous contents were already replaced/truncated, so
-     * unlinking avoids leaving unvalidated content/permissions behind. Cleanup errors are
-     * suppressed on the original failure.
+     * Stage overwrites beside the target and retain its permissions unless explicitly supplied.
+     * A write or permission failure only cleans up the newly created entry.
      */
     fun writeBytesNoFollowWithMeta(
         root: File,
@@ -567,13 +564,34 @@ object WorkspaceSafeFiles {
                 require(!existingAttrs.isSymbolicLink) { "Refusing to write through symbolic link: $displayPath" }
                 require(existingAttrs.isRegularFile) { "Path is not a file: $displayPath" }
                 require(overwrite) { "File already exists: $displayPath" }
+                // A rename only requires directory access. Also require write access to the file.
+                sds.newByteChannel(leafName, setOf(StandardOpenOption.WRITE, LinkOption.NOFOLLOW_LINKS)).use { }
+                val mode = permissions ?: sds.getFileAttributeView(
+                    leafName, PosixFileAttributeView::class.java, LinkOption.NOFOLLOW_LINKS,
+                ).readAttributes().permissions()
+                val temp = dirPath.fileSystem.getPath(".rk_write_${UUID.randomUUID()}")
+                val staged = writeBytesInPinnedDir(
+                    sds, dirPath, temp.toString(), bytes, displayPath, mode, setPermissions,
+                )
+                try {
+                    val current = sds.getFileAttributeView(
+                        leafName, BasicFileAttributeView::class.java, LinkOption.NOFOLLOW_LINKS,
+                    ).readAttributes()
+                    require(current.isRegularFile && current.fileKey() == existingAttrs.fileKey()) {
+                        "File changed during write: $displayPath"
+                    }
+                    sds.move(temp, sds, leafName)
+                } catch (failure: Throwable) {
+                    runCatching { sds.deleteFile(temp) }.exceptionOrNull()?.let(failure::addSuppressed)
+                    throw failure
+                }
+                return@withPinnedDir staged.copy(file = dirPath.resolve(leaf).toFile(), leafName = leaf)
             }
             writeBytesInPinnedDir(
                 sds = sds,
                 dirPath = dirPath,
                 leaf = leaf,
                 bytes = bytes,
-                overwrite = overwrite,
                 displayPath = displayPath,
                 permissions = permissions,
                 setPermissions = setPermissions,
@@ -1001,32 +1019,27 @@ object WorkspaceSafeFiles {
         dirPath: Path,
         leaf: String,
         bytes: ByteArray,
-        overwrite: Boolean,
         displayPath: String,
         permissions: Set<PosixFilePermission>?,
         setPermissions: (PosixFileAttributeView, Set<PosixFilePermission>) -> Unit,
     ): WriteResult {
         val leafPath = dirPath.resolve(leaf)
         val leafName = dirPath.fileSystem.getPath(leaf)
-        val options: Set<OpenOption> = if (overwrite) {
-            setOf(
-                StandardOpenOption.CREATE,
-                StandardOpenOption.TRUNCATE_EXISTING,
-                StandardOpenOption.WRITE,
-                LinkOption.NOFOLLOW_LINKS,
-            )
-        } else {
-            setOf(
-                StandardOpenOption.CREATE_NEW,
-                StandardOpenOption.WRITE,
-                LinkOption.NOFOLLOW_LINKS,
-            )
-        }
+        val options: Set<OpenOption> = setOf(
+            StandardOpenOption.CREATE_NEW, StandardOpenOption.WRITE, LinkOption.NOFOLLOW_LINKS,
+        )
         var written = false
         val writtenSize: Long
         try {
             val channel = try {
-                sds.newByteChannel(leafName, options)
+                if (permissions == null) {
+                    sds.newByteChannel(leafName, options)
+                } else {
+                    val privateMode = java.nio.file.attribute.PosixFilePermissions.asFileAttribute(
+                        setOf(PosixFilePermission.OWNER_READ, PosixFilePermission.OWNER_WRITE),
+                    )
+                    sds.newByteChannel(leafName, options, privateMode)
+                }
             } catch (e: FileAlreadyExistsException) {
                 throw IllegalArgumentException("File already exists: $displayPath", e)
             }

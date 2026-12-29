@@ -12,6 +12,8 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withTimeout
 import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonPrimitive
+import me.rerere.ai.ui.STREAM_CHUNK_RESET_METADATA_KEY
 import kotlinx.serialization.json.jsonPrimitive
 import me.rerere.ai.provider.Model
 import me.rerere.ai.ui.StreamChunk
@@ -24,6 +26,26 @@ import java.io.IOException
 import java.util.Locale
 
 class TranslationHandlerTest {
+    @Test
+    fun `repeated newlines after an incremental body cannot switch to snapshots`() {
+        val accumulator = TranslationTextAccumulator()
+        val parts = listOf("已有完整正文。", "\n", "\n", "\n\n", "最后一行")
+        parts.forEach { accumulator.append(it) }
+        assertEquals(parts.joinToString(""), accumulator.text)
+    }
+
+    @Test
+    fun `reset discards only the corrected segment`() = runBlocking {
+        val reset = JsonObject(mapOf(STREAM_CHUNK_RESET_METADATA_KEY to JsonPrimitive(true)))
+        val chunks = flowOf(
+            StreamChunk.TextDelta("a", "first "),
+            StreamChunk.TextDelta("b", "old"),
+            StreamChunk.TextStart("b", reset),
+            StreamChunk.TextDelta("b", "new"),
+        )
+        assertEquals("first new", chunks.collectTranslatedText(TranslationAccumulationMode.INCREMENTAL).toList().last())
+    }
+
     @Test
     fun `qwen mt plus cumulative snapshots replace instead of appending duplicates`() {
         val accumulator = TranslationTextAccumulator(snapshotMode = true)
@@ -258,7 +280,8 @@ class TranslationHandlerTest {
         val cases = listOf(
             Locale.ITALIAN to "Italian",
             Locale.FRANCE to "French",
-            Locale.SIMPLIFIED_CHINESE to "Chinese",
+            Locale.SIMPLIFIED_CHINESE to "Simplified Chinese",
+            Locale.TRADITIONAL_CHINESE to "Traditional Chinese",
             Locale.forLanguageTag("pt-BR") to "Portuguese",
         )
         for ((locale, expectedName) in cases) {

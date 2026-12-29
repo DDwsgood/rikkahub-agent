@@ -76,14 +76,6 @@ function hasBuiltInSearch(tools: ProviderModel["tools"] | undefined): boolean {
   return tools.some((tool) => getToolType(tool) === SEARCH_TOOL_NAME);
 }
 
-function isGeminiModel(model: ProviderModel | null): boolean {
-  if (!model) {
-    return false;
-  }
-
-  return model.modelId.toLowerCase().includes("gemini");
-}
-
 function getServiceType(service: SearchServiceOption): string | null {
   if (typeof service.type !== "string") {
     return null;
@@ -204,7 +196,7 @@ export function SearchPickerButton({ disabled = false, className }: SearchPicker
         <div className="space-y-3">
           <PickerErrorAlert error={error} />
 
-          {isGeminiModel(currentModel) ? (
+          {currentModel && (currentModel.supportsBuiltInSearch || builtInSearchEnabled) ? (
             <div className="flex items-center gap-3 py-1">
               <div className="flex size-8 shrink-0 items-center justify-center rounded-full bg-muted">
                 <Search className="size-4" />

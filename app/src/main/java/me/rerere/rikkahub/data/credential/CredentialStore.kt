@@ -56,6 +56,7 @@ internal sealed interface CredentialStatus {
 internal interface AccountStateStorage<T> {
     suspend fun load(): CredentialLoadResult<T>
     suspend fun save(state: T)
+    suspend fun saveRevocation(state: T) = save(state)
     suspend fun replaceAfterUnreadable(state: T)
 }
 
@@ -137,7 +138,11 @@ internal class EncryptedCredentialStore<T>(
         withContext(ioDispatcher) { loadLocked() }
     }
 
-    override suspend fun save(state: T) {
+    override suspend fun save(state: T) = persist(state, revocation = false)
+
+    override suspend fun saveRevocation(state: T) = persist(state, revocation = true)
+
+    private suspend fun persist(state: T, revocation: Boolean) {
         var committed = false
         try {
             storeMutex.withLock {
@@ -146,7 +151,7 @@ internal class EncryptedCredentialStore<T>(
                 // committed so the repository can keep the matching in-memory state.
                 currentCoroutineContext().ensureActive()
                 withContext(NonCancellable + ioDispatcher) {
-                    saveLocked(state, quarantineUnreadablePrimary = true)
+                    saveLocked(state, quarantineUnreadablePrimary = true, revocation = revocation)
                     committed = true
                 }
             }
@@ -399,7 +404,7 @@ internal class EncryptedCredentialStore<T>(
         }
     }
 
-    private fun saveLocked(state: T, quarantineUnreadablePrimary: Boolean) {
+    private fun saveLocked(state: T, quarantineUnreadablePrimary: Boolean, revocation: Boolean = false) {
         ensureDirectory()
         val encoded = try {
             encode(state)
@@ -429,8 +434,19 @@ internal class EncryptedCredentialStore<T>(
             }
             if (!roundTrips) throw CredentialWriteException("Staged credentials did not round-trip")
 
-            // 2) Preserve the previous committed primary as `.bak` before replacing it.
-            if (fileOps.exists(primary)) {
+            // A successful revocation must survive loss of the primary. Retire every older
+            // recovery candidate before publishing the primary, including interrupted rotations.
+            if (revocation) {
+                fileOps.writeAndSync(backupStaging, encrypted)
+                fileOps.atomicReplace(backupStaging, backup)
+                for (candidate in recoveryCandidates()) {
+                    if (candidate.file == staging || candidate.file == backup) continue
+                    if (!fileOps.delete(candidate.file) && fileOps.exists(candidate.file)) {
+                        throw CredentialWriteException("Could not retire stale credential recovery file")
+                    }
+                }
+                fileOps.syncDirectory(directory)
+            } else if (fileOps.exists(primary)) {
                 val primaryBytes = try {
                     fileOps.readBytes(primary)
                 } catch (e: Exception) {

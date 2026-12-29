@@ -1255,7 +1255,7 @@ class TaskEngineAndEscalationTest {
             val repaired = settingsState.value
             assertEquals(BotLegacyMigrator.CURRENT_MIGRATION_VERSION, repaired.botMigrationVersion)
             val repairedMain = repaired.assistants.first { it.id == DEFAULT_ASSISTANT_ID }
-            assertEquals(setOf(serverA, serverB), repairedMain.mcpServers)
+            assertEquals("pre-upgrade opt-outs must survive repair", setOf(serverA), repairedMain.mcpServers)
             assertEquals(setOf(serverA, serverB), repaired.assistants.first { it.id == legacyId }.mcpServers)
 
             migrator.migrateIfNeeded()
@@ -1520,8 +1520,10 @@ class TaskEngineAndEscalationTest {
             tokensIn: Long,
             tokensOut: Long,
             updatedAtMs: Long,
+            runId: String?,
         ) {
             rows.computeIfPresent(conversationId) { _, old ->
+                if (old.agentRunId != runId) return@computeIfPresent old
                 old.copy(tripCount = tripCount, tokensIn = tokensIn, tokensOut = tokensOut, updatedAtMs = updatedAtMs)
             }
             publish()

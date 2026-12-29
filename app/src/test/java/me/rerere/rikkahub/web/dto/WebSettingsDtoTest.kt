@@ -199,6 +199,20 @@ class WebSettingsDtoTest {
         json.encodeToString(WebSettingsDto.serializer(), dto)
 
     @Test
+    fun searchCapabilityFollowsEffectiveProviderEvenWithIdenticalModelNames() {
+        val models = listOf(
+            Model(modelId = "gemini-test"),
+            Model(modelId = "gemini-test", providerOverwrite = ProviderSetting.OpenAI(useResponseApi = true)),
+            Model(modelId = "other", providerOverwrite = ProviderSetting.Claude()),
+        )
+        val settings = Settings(providers = listOf(ProviderSetting.OpenAI(useResponseApi = false, models = models)))
+        assertEquals(
+            listOf(false, true, true),
+            settings.toWebSettingsDto().providers.single().models.map { it.supportsBuiltInSearch },
+        )
+    }
+
+    @Test
     fun credentialOnlyChangesProduceEqualProjectionForSseDedup() {
         val baseProvider = ProviderSetting.OpenAI(name = "OpenAI", apiKey = "sk-old")
         val s1 = Settings(

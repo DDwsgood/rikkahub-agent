@@ -525,7 +525,30 @@ class WorkspaceSafeFilesTest {
     }
 
     @Test
-    fun writeBytesPermissionFailureCleansUpCreatedAndOverwrittenLeaves() {
+    fun interruptedOverwriteRetainsOriginalAndSuccessfulOverwritePreservesMode() {
+        val root = tempFolder.newFolder("overwrite")
+        val file = File(root, "existing").apply { writeText("ORIGINAL") }
+        val permissions = PosixFilePermissions.fromString("rwx------")
+        Files.setPosixFilePermissions(file.toPath(), permissions)
+        fun overwrite() = WorkspaceSafeFiles.writeBytesNoFollowWithMeta(
+            root, file.name, "NEW".toByteArray(), overwrite = true,
+        )
+        try {
+            Thread.currentThread().interrupt()
+            assertThrows(IOException::class.java) { overwrite() }
+        } finally {
+            Thread.interrupted()
+        }
+        assertEquals("ORIGINAL", file.readText())
+        assertEquals(listOf(file.name), root.list()!!.toList())
+        assertEquals(permissions, Files.getPosixFilePermissions(file.toPath()))
+        assertEquals(file, overwrite().file)
+        assertEquals("NEW", file.readText())
+        assertEquals(permissions, Files.getPosixFilePermissions(file.toPath()))
+    }
+
+    @Test
+    fun writeBytesPermissionFailureCleansUpOnlyNewLeaves() {
         val root = tempFolder.newFolder("write_perm_cleanup")
         val perms = PosixFilePermissions.fromString("rw-r--r--")
 
@@ -543,7 +566,7 @@ class WorkspaceSafeFilesTest {
         }
         assertFalse(Files.exists(File(root, "marker").toPath(), LinkOption.NOFOLLOW_LINKS))
 
-        // Verification failure (no-op setter leaves default 0644 instead of 0700) also cleans up.
+        // Verification failure (no-op setter leaves the private creation mode) also cleans up.
         assertThrows(IllegalArgumentException::class.java) {
             WorkspaceSafeFiles.writeBytesNoFollowWithMetaInternal(
                 root = root,
@@ -557,7 +580,7 @@ class WorkspaceSafeFilesTest {
         }
         assertFalse(Files.exists(File(root, "verified").toPath(), LinkOption.NOFOLLOW_LINKS))
 
-        // Overwrite failure removes the unvalidated overwritten leaf rather than leaving it.
+        // Overwrite failure removes the unvalidated staging file and preserves the original.
         val existing = File(root, "existing").apply { writeText("ORIGINAL") }
         assertThrows(IOException::class.java) {
             WorkspaceSafeFiles.writeBytesNoFollowWithMetaInternal(
@@ -570,7 +593,8 @@ class WorkspaceSafeFilesTest {
                 setPermissions = { _, _ -> throw IOException("injected overwrite permission failure") },
             )
         }
-        assertFalse(Files.exists(existing.toPath(), LinkOption.NOFOLLOW_LINKS))
+        assertEquals("ORIGINAL", existing.readText())
+        assertEquals(listOf(existing.name), root.list()!!.toList())
     }
 
     @Test

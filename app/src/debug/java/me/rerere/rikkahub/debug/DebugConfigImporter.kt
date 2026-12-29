@@ -216,7 +216,8 @@ internal object DebugConfigImporter {
     suspend fun importConfig(context: Context, intent: Intent): JsonObject {
         val startedAt = System.currentTimeMillis()
         val requestId = intent.getStringExtra("requestId")
-        val deleteSource = intent.getBooleanExtra("deleteSource", true)
+        // push_config explicitly opts in for its staged copy. A manual path can be an original.
+        val deleteSource = intent.getBooleanExtra("deleteSource", false)
         val cleanup = DebugSourceCleanup(deleteSource)
 
         try {

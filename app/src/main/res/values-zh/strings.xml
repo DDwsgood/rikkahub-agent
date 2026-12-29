@@ -2877,7 +2877,7 @@ mDNS 地址：使用 .local 主机名，同一网络中的其他设备可通过�
   <string name="setting_bot_profile_models_compaction_desc">管理主力 / 轻量 / 深度三档模型与长对话自动整理阈值</string>
   <string name="setting_cap_pack_workspace_title">Workspace 沙箱工作区</string>
   <string name="setting_cap_pack_workspace_desc">持久化 PRoot Linux 工作区（/workspace）、文件读写，以及完整的 Python / Node / Shell 工具链（bash、git、rg、fd、jq、curl、ssh、zip、uv 等）</string>
-  <string name="setting_cap_pack_workspace_scratch_hint">未启用此包时，任务 worker 仅在绑定工作区已就绪时可能获得临时 shell：具备相同的完整 workspace 工具链，/etc、/opt、/usr/local、/var、/tmp、/root、/home 等为任务私有；宿主 /proc 与 /sys 被隐藏，/dev 仅暴露安全基础设备（无 /dev/fd）。不能访问 /workspace 或 /sdcard 数据；/usr、/bin、/sbin、/lib、/lib64 等共享系统工具链目录可读写，不要修改。会预置 Alpine apk 公钥，但 apt 写入共享的 /usr 与 /var（非任务私有），全局 npm/pip/cargo 安装不保证与工作区工具一致。</string>
+  <string name="setting_cap_pack_workspace_scratch_hint">关闭后，所有任务都无法使用持久工作区或临时 shell。开启后，如果绑定的工作区已就绪，未获工作区授权的任务可使用临时 shell。它无法访问 /workspace 和 /sdcard，但可读写 /usr、/bin 等共享系统工具目录。</string>
   <string name="setting_cap_pack_browser_title">浏览器深度交互</string>
   <string name="setting_cap_pack_browser_desc">共享登录态 WebView 点击、输入、表单提交、页面 JS 执行与视口控制（只读浏览已在基线常驻）</string>
   <string name="setting_cap_pack_phone_title">手机日常与本地工具</string>

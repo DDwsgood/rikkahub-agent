@@ -252,6 +252,15 @@ class TelegramPollStateTest {
         }
 
     @Test
+    fun `late token rejection cannot disable a replacement bot`() = withTempPrefs { prefs, _ ->
+        prefs.update { it.copy(token = "new-bot", enabled = true) }
+        assertFalse(prefs.disableIfCurrent("old-bot"))
+        assertTrue(prefs.current().enabled)
+        assertTrue(prefs.disableIfCurrent("new-bot"))
+        assertFalse(prefs.current().enabled)
+    }
+
+    @Test
     fun `commitPollProgress rejects stale token fingerprint without overwriting new token state`() =
         withTempPrefs { prefs, _ ->
             val tokenA = "111:TOKEN_A_SECRET_1234567890"

@@ -67,7 +67,7 @@ class GeminiAccountRepository internal constructor(
             } catch (t: Exception) {
                 CredentialLog.warn(TAG, "Failed to load Gemini credentials", t)
                 _credentialStatus.value = CredentialStatus.Unreadable(CredentialFailure.IO)
-                loaded = true
+                loaded = false
             }
         }
     }
@@ -116,7 +116,8 @@ class GeminiAccountRepository internal constructor(
                     )
                 }
             }
-            loaded = true
+            loaded = result !is CredentialLoadResult.Unreadable ||
+                (result.failure != CredentialFailure.IO && result.failure != CredentialFailure.KEY_UNAVAILABLE)
         }
     }
 
@@ -161,6 +162,7 @@ class GeminiAccountRepository internal constructor(
 
         return mutex.withLock {
             ensureLoaded()
+            if (!loaded) ensureReadable()
             val id = identity.email.ifBlank { projectId }
             val existing = state.accounts.firstOrNull { it.id == id }
             val account = GeminiAccount(
@@ -504,6 +506,10 @@ class GeminiAccountRepository internal constructor(
         try {
             if (replaceUnreadable) {
                 store.replaceAfterUnreadable(newState)
+            } else if (state.accounts.any { old ->
+                    newState.accounts.none { it.id == old.id && (!old.enabled || it.enabled) }
+                }) {
+                store.saveRevocation(newState)
             } else {
                 store.save(newState)
             }

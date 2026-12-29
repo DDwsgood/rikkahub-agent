@@ -265,7 +265,7 @@ class TelegramBotClient internal constructor(
      * Long-poll for new updates. Suspends up to ~50s on the server side. Returns the array
      * of updates (possibly empty) and the recommended next offset.
      */
-    suspend fun getUpdates(offset: Long, timeoutSec: Int = 30): JsonArray {
+    suspend fun getUpdates(offset: Long, timeoutSec: Int = 30, tokenOverride: String? = null): JsonArray {
         val body = buildJsonObject {
             put("offset", offset)
             put("timeout", timeoutSec)
@@ -280,7 +280,7 @@ class TelegramBotClient internal constructor(
                 add("my_chat_member")
             })
         }
-        val res = call(pollClient, "getUpdates", body)
+        val res = call(pollClient, "getUpdates", body, tokenOverride)
         return res.jsonArray
     }
 

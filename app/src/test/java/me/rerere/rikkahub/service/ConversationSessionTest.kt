@@ -11,6 +11,7 @@ import kotlinx.coroutines.cancel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeout
 import me.rerere.ai.core.MessageRole
@@ -28,6 +29,35 @@ import org.junit.Test
 import kotlin.uuid.Uuid
 
 class ConversationSessionTest {
+    @Test
+    fun `cancelled stream waits for background write and rejects a superseded generation`() = runBlocking {
+        val id = Uuid.random()
+        val session = ConversationSession(id, Conversation.ofId(id), this, {})
+        val mutex = Mutex(locked = true)
+        val entering = CompletableDeferred<Unit>()
+        var saved: Conversation? = null
+        val generation = session.generationNumber
+        val collector = launch(start = CoroutineStart.UNDISPATCHED) {
+            try {
+                awaitCancellation()
+            } finally {
+                entering.complete(Unit)
+                session.finishStreamWrite(mutex, generation, { session }) {
+                    session.state.value.copy(title = "last chunk").also { saved = it }
+                }
+            }
+        }
+        collector.cancel()
+        withTimeout(2_000) { entering.await() }
+        assertNull(saved)
+        mutex.unlock()
+        withTimeout(2_000) { collector.join() }
+        assertEquals("last chunk", saved?.title)
+        session.setJob(null)
+        assertNull(session.finishStreamWrite(mutex, generation, { session }) { error("stale generation") })
+        assertNull(session.finishStreamWrite(mutex, session.generationNumber, { null }) { error("removed session") })
+    }
+
     @Test
     fun `stop does not resume queued approval when predecessor cancels immediately`() = runBlocking {
         val scope = CoroutineScope(SupervisorJob() + Dispatchers.Unconfined)

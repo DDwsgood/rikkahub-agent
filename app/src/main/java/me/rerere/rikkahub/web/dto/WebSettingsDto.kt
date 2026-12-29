@@ -9,6 +9,7 @@ import me.rerere.ai.provider.Model
 import me.rerere.ai.provider.ModelAbility
 import me.rerere.ai.provider.ModelType
 import me.rerere.ai.provider.ProviderSetting
+import me.rerere.ai.provider.supportsBuiltInTool
 import me.rerere.rikkahub.data.ai.mcp.McpCommonOptions
 import me.rerere.rikkahub.data.ai.mcp.McpServerConfig
 import me.rerere.rikkahub.data.ai.mcp.McpTool
@@ -98,6 +99,7 @@ data class WebProviderModelDto(
     val outputModalities: List<Modality>,
     val abilities: List<ModelAbility>,
     val tools: Set<BuiltInTools>,
+    val supportsBuiltInSearch: Boolean,
 )
 
 @Serializable
@@ -213,10 +215,10 @@ private fun ProviderSetting.toWebDto(): WebProviderProfileDto = WebProviderProfi
     id = id.toString(),
     enabled = enabled,
     name = name,
-    models = models.map { it.toWebDto() },
+    models = models.map { it.toWebDto(this) },
 )
 
-private fun Model.toWebDto(): WebProviderModelDto = WebProviderModelDto(
+private fun Model.toWebDto(provider: ProviderSetting): WebProviderModelDto = WebProviderModelDto(
     id = id.toString(),
     modelId = modelId,
     displayName = displayName,
@@ -225,6 +227,7 @@ private fun Model.toWebDto(): WebProviderModelDto = WebProviderModelDto(
     outputModalities = outputModalities,
     abilities = abilities,
     tools = tools,
+    supportsBuiltInSearch = (providerOverwrite ?: provider).supportsBuiltInTool(BuiltInTools.Search),
 )
 
 private fun Assistant.toWebDto(): WebAssistantProfileDto = WebAssistantProfileDto(

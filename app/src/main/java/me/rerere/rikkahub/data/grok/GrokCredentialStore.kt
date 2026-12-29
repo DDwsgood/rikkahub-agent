@@ -27,6 +27,7 @@ internal class GrokCredentialStore(
     override suspend fun load(): CredentialLoadResult<GrokAccountState> = store.load()
 
     override suspend fun save(state: GrokAccountState) = store.save(state)
+    override suspend fun saveRevocation(state: GrokAccountState) = store.saveRevocation(state)
 
     override suspend fun replaceAfterUnreadable(state: GrokAccountState) =
         store.replaceAfterUnreadable(state)

@@ -700,6 +700,21 @@ class CodexAccountTest {
     }
 
     @Test
+    fun `temporary read failure blocks replacement then login retains existing accounts`() = runBlocking {
+        val storage = InMemoryCodexStorage(
+            CodexAccountState(accounts = listOf(account("a"), account("b")))
+        ).apply { loadResult = CredentialLoadResult.Unreadable(CredentialFailure.IO) }
+        val repo = CodexAccountRepository(storage, OkHttpClient(), json)
+        repo.ensureLoaded()
+        assertTrue(runCatching { repo.saveLogin(loginTokenJson()) }.isFailure)
+        assertEquals(0, storage.writeCount)
+        storage.loadResult = null
+        val login = repo.saveLogin(loginTokenJson())
+        assertEquals(setOf("a", "b", login.id), repo.accounts.value.map { it.id }.toSet())
+        assertEquals(0, storage.replaceCount)
+    }
+
+    @Test
     fun `unreadable credentials are reported explicitly and login replaces after quarantine`() = runBlocking {
         val storage = InMemoryCodexStorage().apply {
             loadResult = CredentialLoadResult.Unreadable(CredentialFailure.CORRUPT)

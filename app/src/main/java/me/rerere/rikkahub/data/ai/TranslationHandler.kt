@@ -14,6 +14,7 @@ import me.rerere.ai.provider.ProviderManager
 import me.rerere.ai.provider.TextGenerationParams
 import me.rerere.ai.provider.withoutBuiltInTools
 import me.rerere.ai.registry.ModelRegistry
+import me.rerere.ai.ui.STREAM_CHUNK_RESET_METADATA_KEY
 import me.rerere.ai.ui.StreamChunk
 import me.rerere.ai.ui.UIMessage
 import me.rerere.rikkahub.data.datastore.Settings
@@ -62,7 +63,7 @@ class TranslationHandler(
  * - [SNAPSHOT]: each chunk is the complete translation so far and replaces the previous text.
  * - [AUTO]: incremental by default, but a gateway may ignore incremental streaming and send
  *   cumulative snapshots. The two contracts are inherently ambiguous from chunk text alone,
- *   so cumulative mode is only switched on after two consecutive prefix-chain links with at
+ *   so cumulative mode is only switched on after two prefix-chain links from the start with at
  *   least one strict extension. A single overlap such as "的" followed by "的确" stays
  *   lossless; a delta stream that happens to form two prefix links is treated as cumulative
  *   (see [TranslationTextAccumulator]).
@@ -105,7 +106,7 @@ internal fun buildTranslationRequestPlan(
     if (!ModelRegistry.QWEN_MT.match(model.modelId)) {
         val prompt = translatePrompt.applyPlaceholders(
             "source_text" to sourceText,
-            "target_lang" to targetLanguageEnglishName(targetLanguage),
+            "target_lang" to translationPromptLanguage(targetLanguage),
         )
         return TranslationRequestPlan(
             messages = listOf(UIMessage.user(prompt)),
@@ -151,6 +152,20 @@ internal fun buildTranslationRequestPlan(
  * 例如 `Locale.ITALIAN.toString()` 是 "it"，模型可能把它当成英文代词而翻错语言。
  * 未知或空 Locale 回退到英文显示名/语言标签，保证占位符不为空白。
  */
+private fun translationPromptLanguage(locale: Locale): String {
+    if (locale.language == "zh") {
+        when (locale.script) {
+            "Hant" -> return "Traditional Chinese"
+            "Hans" -> return "Simplified Chinese"
+        }
+        when (locale.country) {
+            "TW", "HK", "MO" -> return "Traditional Chinese"
+            "CN", "SG" -> return "Simplified Chinese"
+        }
+    }
+    return targetLanguageEnglishName(locale)
+}
+
 internal fun targetLanguageEnglishName(targetLanguage: Locale): String {
     val displayLanguage = targetLanguage.getDisplayLanguage(Locale.ENGLISH).trim()
     if (displayLanguage.isNotEmpty() && !displayLanguage.equals(targetLanguage.language, ignoreCase = true)) {
@@ -217,6 +232,7 @@ internal class TranslationTextAccumulator(
     private var prefixLinkCount: Int = 0
     private var prefixChainHasStrictExtension: Boolean = false
     private var cumulativeConfirmed: Boolean = false
+    private var incrementalConfirmed: Boolean = false
 
     fun append(incoming: String): String {
         if (incoming.isEmpty()) return text
@@ -229,6 +245,7 @@ internal class TranslationTextAccumulator(
     }
 
     private fun appendAuto(incoming: String): String {
+        if (incrementalConfirmed) return text + incoming
         if (cumulativeConfirmed) {
             previousIncoming = incoming
             return incoming
@@ -238,6 +255,9 @@ internal class TranslationTextAccumulator(
             prefixLinkCount += 1
             if (incoming.length > previous.length) prefixChainHasStrictExtension = true
         } else {
+            // A cumulative stream must extend from the first frame. Repeated newlines or
+            // words midway through a delta stream must never replace the preceding text.
+            if (previous != null) incrementalConfirmed = true
             prefixLinkCount = 0
             prefixChainHasStrictExtension = false
         }
@@ -261,6 +281,27 @@ internal fun Flow<StreamChunk>.collectTranslatedText(
     accumulationMode: TranslationAccumulationMode,
     onStreamUpdate: ((String) -> Unit)? = null,
 ): Flow<String> = flow {
+    if (accumulationMode == TranslationAccumulationMode.INCREMENTAL) {
+        val segments = linkedMapOf<String, StringBuilder>()
+        var last = ""
+        collect { chunk ->
+            when (chunk) {
+                is StreamChunk.TextStart -> {
+                    if (chunk.metadata?.get(STREAM_CHUNK_RESET_METADATA_KEY) != JsonPrimitive(true)) return@collect
+                    segments[chunk.id] = StringBuilder()
+                }
+                is StreamChunk.TextDelta -> segments.getOrPut(chunk.id) { StringBuilder() }.append(chunk.text)
+                else -> return@collect
+            }
+            val text = segments.values.joinToString("")
+            if (text != last && (text.isNotBlank() || last.isNotEmpty())) {
+                last = text
+                onStreamUpdate?.invoke(text)
+                emit(text)
+            }
+        }
+        return@flow
+    }
     val accumulator = TranslationTextAccumulator(accumulationMode)
     var lastEmitted = ""
     collect { chunk ->

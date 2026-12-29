@@ -222,8 +222,16 @@ class MessageFtsManager(private val database: AppDatabase) {
     suspend fun indexConversation(conversation: Conversation) =
         database.withTransaction { indexConversationLocked(conversation) }
 
-    internal suspend fun indexConversationLocked(conversation: Conversation) {
-        val conversationId = conversation.id.toString()
+    internal suspend fun indexConversationLocked(conversation: Conversation) = indexMessagesLocked(
+        conversation.id.toString(), conversation.title, conversation.updateAt.toEpochMilli(), conversation.messageNodes,
+    )
+
+    internal suspend fun indexMessagesLocked(
+        conversationId: String,
+        title: String,
+        updateAtMs: Long,
+        nodes: List<MessageNode>,
+    ) {
         db.execSQL("DELETE FROM message_fts WHERE conversation_id = ?", arrayOf(conversationId))
         // Source reads propagate failures so a rebuild never indexes a partial/empty projection
         // and silently clears its pending marker. In particular the privacy filter below must
@@ -234,7 +242,7 @@ class MessageFtsManager(private val database: AppDatabase) {
         if (taskSession?.sessionKind == SessionKind.SCRATCHPAD.wire) {
             return
         }
-        conversation.messageNodes.forEach { node ->
+        nodes.forEach { node ->
             val message = selectMessageForFts(node) ?: return@forEach
             val text = message.extractFtsText()
             if (text.isNotBlank()) {
@@ -243,8 +251,8 @@ class MessageFtsManager(private val database: AppDatabase) {
                     nodeId = node.id.toString(),
                     messageId = message.id.toString(),
                     conversationId = conversationId,
-                    title = conversation.title,
-                    updateAtMs = conversation.updateAt.toEpochMilli(),
+                    title = title,
+                    updateAtMs = updateAtMs,
                 )
             }
         }

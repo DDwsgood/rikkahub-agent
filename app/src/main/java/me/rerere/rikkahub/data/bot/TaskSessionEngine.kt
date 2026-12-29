@@ -1045,35 +1045,20 @@ class TaskSessionEngine internal constructor(
         val job = scope.launch(Dispatchers.IO, start = CoroutineStart.LAZY) { run(turnToken) }
         val active = ActiveTaskTurn(job = job, turnToken = turnToken)
         activeJobs[id] = active
-        job.invokeOnCompletion {
-            // Only the owning turn may clean up: a timed-out cancellation may have already
-            // detached and cleaned this turn, and a fast completion must never erase a newer
-            // resumed turn's state. Cleanup stays before removal so a new launch cannot start
-            // until it finishes.
-            if (activeJobs[id] === active) {
-                confirmedGenerationStops.remove(id, active.turnToken)
-                releaseTaskHeadlessToken(id)
-                TaskExecutionRegistry.unregisterTaskLimits(id)
-                finishPackGrantsTracking(id)
-                seenGlobalPacksByTask.remove(id)
-                deliveryTargetsByTask.remove(id)
-                taskReports.remove(id)
-                ConversationSystemAddendum.clear(id)
-                escalationCoordinator.cancelAllForTask(id, "task_finished")
-                activeJobs.remove(id, active)
-                signalTaskStateChanged(id)
-            }
-        }
+        job.invokeOnCompletion { cleanupActiveTaskState(id, active) }
         signalTaskStateChanged(id)
         job.start()
     }
 
     /** Cleans per-turn runtime state after a worker exited or cancellation timed it out. */
     private fun cleanupActiveTaskState(id: Uuid, active: ActiveTaskTurn) {
-        if (activeJobs.remove(id, active)) {
+        // Completion and the cancellation timeout can race. Keep the slot occupied until
+        // the sole owner has finished every cleanup keyed only by conversation ID.
+        synchronized(active) {
             if (active.job.isCompleted) {
                 confirmedGenerationStops.remove(id, active.turnToken)
             }
+            if (activeJobs[id] !== active) return
             releaseTaskHeadlessToken(id)
             TaskExecutionRegistry.unregisterTaskLimits(id)
             finishPackGrantsTracking(id)
@@ -1082,6 +1067,7 @@ class TaskSessionEngine internal constructor(
             taskReports.remove(id)
             ConversationSystemAddendum.clear(id)
             escalationCoordinator.cancelAllForTask(id, "task_finished")
+            activeJobs.remove(id, active)
             signalTaskStateChanged(id)
         }
     }
@@ -2172,12 +2158,13 @@ class TaskSessionEngine internal constructor(
         val heartbeatThrottle = HeartbeatThrottle(AgentRunDefaults.HEARTBEAT_INTERVAL_MS / 2)
         val progressJob = scope.launch(Dispatchers.IO) {
             pendingProgress.filterNotNull().conflate().collect { value ->
+                if (activeJobs[convId]?.turnToken != turnToken) return@collect
                 val (steps, tokensIn, tokensOut) = value
                 persistTaskProgressUpdate(
                     taskSessionRepo = taskSessionRepo,
                     agentRunRepo = agentRunRepo,
                     conversationId = convId,
-                    ledgerId = ledgerIds[convId],
+                    ledgerId = session.agentRunId,
                     heartbeatThrottle = heartbeatThrottle,
                     steps = steps,
                     tokensIn = tokensIn,
@@ -2192,7 +2179,7 @@ class TaskSessionEngine internal constructor(
         val heartbeatJob = scope.launch(Dispatchers.IO) {
             runPeriodicHeartbeat(
                 intervalMs = AgentRunDefaults.HEARTBEAT_INTERVAL_MS,
-                ledgerIdProvider = { ledgerIds[convId] },
+                ledgerIdProvider = { session.agentRunId },
                 beat = { ledgerId -> runCatching { agentRunRepo.heartbeat(ledgerId) } },
             )
         }
@@ -2335,17 +2322,17 @@ class TaskSessionEngine internal constructor(
                 // tool/artifact export is interrupted by shell deletion and no generation keeps
                 // writing messages after the task row becomes terminal.
                 stopGeneration()
-                // Preserve any artifacts already submitted in this turn's report before cleanup.
-                runCatching {
-                    taskReports[convId]?.artifacts
-                        ?.takeIf { it.isNotEmpty() }
-                        ?.let { taskArtifactRepo.saveAll(it) }
-                }
-                escalationCoordinator.cancelAllForTask(convId, "cancelled")
+                // cancelTask and the owning completion callback clear pending escalations.
+                // A delayed cancellation here may be running after a new turn was registered.
                 finalizeMutexFor(convId).withLock {
                     // A detached/timed-out old worker or one superseded by a resumed turn must
                     // never overwrite the newer turn's row or ledger.
                     if (activeJobs[convId]?.turnToken != turnToken) return@withLock
+                    runCatching {
+                        taskReports[convId]?.artifacts
+                            ?.takeIf { it.isNotEmpty() }
+                            ?.let { taskArtifactRepo.saveAll(it) }
+                    }
                     val existing = runCatching { taskSessionRepo.getById(convId) }.getOrNull()
                     val naturalTerminal = existing?.status?.let { it.isTerminal && it != TaskSessionStatus.CANCELLED } == true
                     if (!naturalTerminal) {
@@ -2405,12 +2392,14 @@ class TaskSessionEngine internal constructor(
             // turn was cancelled, a plain cancelAndJoin() would immediately throw and leave the
             // collector running while the final snapshot races it.
             flushTaskProgressOnTurnEnd(progressJob, pendingProgress) { finalProgress ->
+                if (activeJobs[convId]?.turnToken != turnToken) return@flushTaskProgressOnTurnEnd
                 runCatching {
                     taskSessionRepo.updateProgress(
                         convId,
                         finalProgress.first,
                         finalProgress.second,
                         finalProgress.third,
+                        session.agentRunId,
                     )
                 }
             }
@@ -2911,7 +2900,7 @@ internal suspend fun persistTaskProgressUpdate(
     if (heartbeatThrottle.shouldBeat() && ledgerId != null) {
         runCatching { agentRunRepo.heartbeat(ledgerId) }
     }
-    runCatching { taskSessionRepo.updateProgress(conversationId, steps, tokensIn, tokensOut) }
+    runCatching { taskSessionRepo.updateProgress(conversationId, steps, tokensIn, tokensOut, ledgerId) }
 }
 
 /**

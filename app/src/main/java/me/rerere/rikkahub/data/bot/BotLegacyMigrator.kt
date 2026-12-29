@@ -40,8 +40,8 @@ private const val MIGRATOR_TAG = "BotLegacyMigrator"
  *
  * MCP migration note: in Bot mode every Task/scratchpad conversation resolves to the pinned
  * DEFAULT_ASSISTANT_ID row and filters available MCP tools through that row's `mcpServers`.
- * Legacy non-default assistants' bindings are therefore unioned into that row so existing MCP
- * tools remain available to workers once PRIVACY_EXTERNAL is enabled. Main Bot itself still
+ * Import legacy bindings on first migration or when rebuilding a missing default row.
+ * Preserve the configured bindings of an existing, migrated default. Main Bot itself still
  * never mounts MCP tools by runtime policy; PRIVACY_EXTERNAL is never auto-granted here.
  */
 class BotLegacyMigrator internal constructor(
@@ -260,7 +260,7 @@ class BotLegacyMigrator internal constructor(
         /**
          * Version history:
          *  1 (implicit, `botModeMigrated = true`): legacy multi-assistant -> single Main Bot.
-         *  2: merge legacy non-default assistant MCP bindings into the pinned default row.
+         *  2: merge MCP bindings on first migration or when reconstructing a missing default.
          */
         internal const val CURRENT_MIGRATION_VERSION = 2
 
@@ -392,8 +392,8 @@ class BotLegacyMigrator internal constructor(
          * Merges every legacy non-default assistant's MCP server bindings into the pinned
          * default assistant row, deduplicating server IDs. Conflict policy: the default row's
          * existing bindings and every other field are preserved (union, never overwrite); the
-         * legacy rows themselves are left untouched. Callers must run this only for an
-         * unversioned/older Bot migration so an explicit later user edit is not re-merged.
+         * legacy rows themselves are left untouched. Never re-merge into an existing
+         * migrated default: missing bindings may be deliberate user edits.
          */
         internal fun mergeLegacyMcpBindingsIntoDefault(assistants: List<Assistant>): List<Assistant> {
             val withDefault = ensureDefaultAssistantConfigured(assistants)
@@ -422,7 +422,13 @@ class BotLegacyMigrator internal constructor(
             val normalized = normalizeBotModeSettings(settings)
             if (normalized.botMigrationVersion >= CURRENT_MIGRATION_VERSION) return normalized
             return normalized.copy(
-                assistants = mergeLegacyMcpBindingsIntoDefault(normalized.assistants),
+                // On an already migrated installation an empty or smaller set can be an
+                // explicit user choice. Only reconstruct bindings when the row was missing.
+                assistants = if (settings.assistants.none { it.id == DEFAULT_ASSISTANT_ID }) {
+                    mergeLegacyMcpBindingsIntoDefault(normalized.assistants)
+                } else {
+                    normalized.assistants
+                },
                 botMigrationVersion = CURRENT_MIGRATION_VERSION,
             )
         }

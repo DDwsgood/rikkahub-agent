@@ -1107,7 +1107,7 @@ class BotRefactorVerificationTest {
         }
         override suspend fun listAwaitingTasks(): List<TaskSessionEntity> =
             map.values.filter { it.sessionKind == "task" && it.status in setOf("awaiting_user", "awaiting_approval") }
-        override suspend fun updateProgress(conversationId: String, tripCount: Int, tokensIn: Long, tokensOut: Long, updatedAtMs: Long) {}
+        override suspend fun updateProgress(conversationId: String, tripCount: Int, tokensIn: Long, tokensOut: Long, updatedAtMs: Long, runId: String?) {}
         override suspend fun markFinished(conversationId: String, status: String, summary: String?, updatedAtMs: Long, finishedAtMs: Long) {
             map[conversationId]?.let { map[conversationId] = it.copy(status = status, summary = summary, updatedAtMs = updatedAtMs, finishedAtMs = finishedAtMs) }
             publish()

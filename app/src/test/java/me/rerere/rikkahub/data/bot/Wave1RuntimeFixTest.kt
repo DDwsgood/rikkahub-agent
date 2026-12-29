@@ -1427,8 +1427,8 @@ class Wave1RuntimeFixTest {
         }
         override suspend fun listAwaitingTasks(): List<TaskSessionEntity> =
             rows.values.filter { it.sessionKind == "task" && it.status in setOf("awaiting_user", "awaiting_approval") }
-        override suspend fun updateProgress(conversationId: String, tripCount: Int, tokensIn: Long, tokensOut: Long, updatedAtMs: Long) {
-            rows.computeIfPresent(conversationId) { _, old -> old.copy(tripCount = tripCount, tokensIn = tokensIn, tokensOut = tokensOut, updatedAtMs = updatedAtMs) }
+        override suspend fun updateProgress(conversationId: String, tripCount: Int, tokensIn: Long, tokensOut: Long, updatedAtMs: Long, runId: String?) {
+            rows.computeIfPresent(conversationId) { _, old -> if (old.agentRunId != runId) old else old.copy(tripCount = tripCount, tokensIn = tokensIn, tokensOut = tokensOut, updatedAtMs = updatedAtMs) }
             publish()
         }
         override suspend fun markFinished(conversationId: String, status: String, summary: String?, updatedAtMs: Long, finishedAtMs: Long) {

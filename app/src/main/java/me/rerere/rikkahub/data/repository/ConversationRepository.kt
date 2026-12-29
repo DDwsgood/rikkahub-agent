@@ -592,7 +592,11 @@ class ConversationRepository(
                     messageFtsManager.deleteConversation(conversationId)
                 }
             },
-            { filesManager.deleteChatFiles(fullConversation.files) },
+            {
+                // Old forks and a failed local copy may share nested tool attachments.
+                val orphaned = fullConversation.files.filterNot { hasFileReference(it.toString()) }
+                if (orphaned.isNotEmpty()) filesManager.deleteChatFiles(orphaned)
+            },
             { draftStore?.discard(conversation.id) },
             { removeWidgetState(conversation.id, null) },
             // Staged task artifact files are removed after the DB transaction committed so a

@@ -3592,6 +3592,7 @@ class ChatService(
 
             // start generating
             val session = getOrCreateSession(conversationId)
+            val streamGeneration = session.generationNumber
             // Upstream 2.4.10+ (context compaction): the request is built from the compacted
             // view, never the raw history. When regenerating an assistant message the view is
             // clipped to the regenerated range so the request matches what a normal turn sent.
@@ -4170,16 +4171,6 @@ class ChatService(
 
             val yoloSnapshot = toolApprovalPreferences.currentYolo()
             val alwaysAllowedSnapshot = toolApprovalPreferences.current()
-            val effectiveTurnPermissionMode = if (
-                (me.rerere.rikkahub.data.ai.tools.HeadlessConversations
-                    .shouldAutoApprove(conversationId) && activeTaskSession == null) || isSetupSession
-            ) {
-                null
-            } else {
-                toolApprovalPreferences.currentPermissionMode()
-            }
-            val allowRemoteBuiltInToolsInManual =
-                toolApprovalPreferences.currentAllowBuiltInServerToolsInManual()
             val isToolAutoApprovedSync: (String) -> Boolean = { toolName ->
                 if (toolName == "ask_user") {
                     me.rerere.rikkahub.data.ai.tools.HeadlessConversations
@@ -4194,32 +4185,18 @@ class ChatService(
                 }
             }
 
-            // Honor explicit user search OFF toggle in Main Bot & Scratchpad; Task workers keep web search.
-            // When provider built-in search is unavailable/disabled (manual mode without explicit
-            // consent, unsupported provider, etc.), fall back to local approval-gated search_web.
-            val webSearchTools = if (
-                !isMemoryCurationSession && shouldUseExternalWebSearch(
-                    assistant = assistant,
-                    model = model,
-                    provider = resolvedProvider,
-                    mode = effectiveTurnPermissionMode,
-                    allowRemoteBuiltInToolsInManual = allowRemoteBuiltInToolsInManual,
-                    forceTaskSearch = activeTaskSession != null,
-                )
-            ) {
+            // Prepare the fallback once; GenerationLoop selects it using each request's consent.
+            suspend fun requestPermissionMode(): ChatPermissionMode? {
+                val unattended = me.rerere.rikkahub.data.ai.tools.HeadlessConversations
+                    .shouldAutoApprove(conversationId) && activeTaskSession == null
+                return if (unattended || isSetupSession) null else toolApprovalPreferences.currentPermissionMode()
+            }
+            val wantsSearch = activeTaskSession != null || assistant.enableWebSearch || BuiltInTools.Search in model.tools
+            val webSearchTools = if (!isMemoryCurationSession && wantsSearch) {
                 createSearchTools(settings, today = prefixSnapshot.pinnedDate, mediaContext = context)
             } else {
-                emptyList()
+                emptySet()
             }
-            val effectiveBuiltInToolsForTurn = resolveEffectiveBuiltInTools(
-                model = model,
-                provider = resolvedProvider,
-                mode = effectiveTurnPermissionMode,
-                allowRemoteBuiltInToolsInManual = allowRemoteBuiltInToolsInManual,
-            )
-            val webSearchActiveForPrompt = assistant.enableWebSearch ||
-                webSearchTools.any { it.name == "search_web" } ||
-                BuiltInTools.Search in effectiveBuiltInToolsForTurn
             val skillTools = if (!isMemoryCurationSession && effectiveAssistant.enabledSkills.isNotEmpty()) {
                 createSkillTools(
                     enabledSkills = effectiveAssistant.enabledSkills,
@@ -4411,10 +4388,12 @@ class ChatService(
                                     runCatching { skillManager.listSkills() }.getOrDefault(emptyList()),
                                 )
                             ) add("run_js")
-                            if (webSearchActiveForPrompt) {
-                                add("search_web")
-                                add("web_fetch")
-                                add("web_extract")
+                            if (webSearchTools.isNotEmpty() && shouldUseExternalWebSearch(
+                                    assistant, model, resolvedProvider, requestPermissionMode(),
+                                    toolApprovalPreferences.currentAllowBuiltInServerToolsInManual(),
+                                )
+                            ) {
+                                webSearchTools.filter { isTaskToolCurrentlyAuthorized(it.name) }.forEach { add(it.name) }
                             }
                             if (effectiveAssistant.enableMemory) add("memory_search")
                         }.sorted()
@@ -4522,7 +4501,6 @@ class ChatService(
                 buildList {
                     addAll(directLocalTools)
                     addAll(workspaceTools)
-                    addAll(webSearchTools)
                     addAll(skillTools)
                     addAll(botOrchestrationTools)
                     addAll(taskWorkerTools)
@@ -4536,9 +4514,7 @@ class ChatService(
             val channelAddendum = session.activeTurnAddendum?.takeIf { it.isNotBlank() }
                 ?: me.rerere.rikkahub.data.ai.tools.ConversationSystemAddendum.get(conversationId)
             val supportsRikkaUi = !baseInvocationCtx.isHeadless && channelAddendum.isNullOrBlank() && !isSetupSession
-            val hasMediaSearchTool = webSearchTools.any { it.name == "search_media" }
-
-            val overrideStableSystemPrompt: String? = when {
+            fun stablePromptForRequest(webSearchActiveForPrompt: Boolean, hasMediaSearchTool: Boolean): String? = when {
                 isMemoryCurationSession -> me.rerere.rikkahub.data.bot.MemoryCurationPrompts.SYSTEM_PROMPT
                 activeTaskSession != null -> me.rerere.rikkahub.data.bot.BotPrompts.buildTaskWorkerStablePrompt(
                     presentationMode = activeTaskSession.presentationMode,
@@ -4653,7 +4629,8 @@ class ChatService(
                 // having to plumb a parameter all the way through sendMessage. Returns null
                 // for in-app conversations that didn't register one.
                 systemAddendum = effectiveSystemAddendum,
-                overrideStableSystemPrompt = overrideStableSystemPrompt,
+                fallbackSearchTools = webSearchTools,
+                stablePromptForRequest = ::stablePromptForRequest,
                 includeProcessReporting = (activeTaskSession == null && !isMemoryCurationSession),
                 allowMemoryWriteTool = allowMemoryWriteTool,
                 isToolAutoApproved = { toolName ->
@@ -4695,15 +4672,7 @@ class ChatService(
                     }
                 },
                 reviewToolForAutoApproval = autoApprovalPolicy::review,
-                currentPermissionMode = {
-                    // P0-03: Isolated Task Sessions obey user's MANUAL / AUTO_REVIEW / FULL_ACCESS policy!
-                    // Only truly unattended Cron/Workflow runs (shouldAutoApprove == true) bypass interactive mode.
-                    if ((me.rerere.rikkahub.data.ai.tools.HeadlessConversations.shouldAutoApprove(conversationId) && activeTaskSession == null) || isSetupSession) {
-                        null
-                    } else {
-                        toolApprovalPreferences.currentPermissionMode()
-                    }
-                },
+                currentPermissionMode = ::requestPermissionMode,
                 allowRemoteBuiltInToolsInManual = {
                     toolApprovalPreferences.currentAllowBuiltInServerToolsInManual()
                 },
@@ -4822,35 +4791,40 @@ class ChatService(
                 // 可能被取消了，或者意外结束，兜底更新。Apply atomically against the latest
                 // state so a concurrent steer/translation/metadata update is never reverted.
                 val cancelledMessages = cancelledSnapshot.get()
-                val updatedConversation = persistenceMutexFor(conversationId).withLock {
-                    transitionConversationState(conversationId) { current ->
-                        val finalState = cancelledMessages?.let { mergeSnapshotInto(current, it) } ?: current
-                        finalState.copy(
-                            messageNodes = finalState.messageNodes.map { node ->
+                // Waiting for the mutex can itself be cancelled. Keep the merge and indexed
+                // write together so an unindexed background flush cannot consume this marker.
+                val updatedConversation = session.finishStreamWrite(
+                    persistenceMutexFor(conversationId), streamGeneration, { sessions[conversationId] },
+                ) {
+                    val snapshot = transitionSessionState(session) { current ->
+                        val merged = cancelledMessages?.let { mergeSnapshotInto(current, it) } ?: current
+                        merged.copy(
+                            messageNodes = merged.messageNodes.map { node ->
                                 node.copy(messages = node.messages.map { it.finishReasoning() })
                             },
                             updateAt = Instant.now()
                         )
-                    }?.second ?: getConversationFlow(conversationId).value
-                }
-                // The stream may end because it is waiting for approval, because the user
-                // stopped it, or because transport failed. All three cases must leave the latest
-                // partial assistant message and tool calls on disk.
-                markStreamingPersistence(conversationId)
-                // onCompletion also runs for cancellation. Keep this final write alive after a
-                // user presses Stop so a cancelled job cannot discard its last partial chunk.
-                withContext(NonCancellable) {
-                    if (persistStreamingStateNow(conversationId, updateSearchIndex = true)) {
+                    }?.second ?: session.state.value
+                    markStreamingPersistence(conversationId)
+                    val marker = pendingStreamingPersistence[conversationId]
+                    val saved = runCatching { persistConversationSnapshot(conversationId, snapshot) }
+                        .onFailure { Log.w(TAG, "Final stream write failed for $conversationId", it) }
+                        .getOrDefault(false)
+                    if (saved && marker != null && pendingStreamingPersistence.remove(conversationId, marker)) {
                         streamingPersistScheduler.markPersisted(conversationId)
                     }
-                    // Update TaskSession progress counters if this is an isolated Task Session.
-                    if (activeTaskSession != null && taskSessionRepository != null) {
+                    snapshot
+                } ?: return@onCompletion
+                if (activeTaskSession != null && taskSessionRepository != null) {
+                    withContext(NonCancellable) {
                         // Same counters the task engine persists, so the order of the two writes
                         // cannot change the result. Scheduled runs have no other progress writer.
                         me.rerere.rikkahub.data.bot.TaskExecutionRegistry.progressFor(conversationId)
                             ?.let { (steps, tokensIn, tokensOut) ->
                                 runCatching {
-                                    taskSessionRepository.updateProgress(conversationId, steps, tokensIn, tokensOut)
+                                    taskSessionRepository.updateProgress(
+                                        conversationId, steps, tokensIn, tokensOut, activeTaskSession.agentRunId,
+                                    )
                                 }
                             }
                     }
@@ -6611,7 +6585,7 @@ class ChatService(
             if (next === current) return ConversationStateTransition(current, current)
             if (session.state.compareAndSet(current, next)) {
                 if (cleanupRemovedFiles) {
-                    scheduleRemovedFileCleanup(conversationId, current, next)
+                    session.trackRemovedFiles(current, next)
                 }
                 return ConversationStateTransition(current, next)
             }
@@ -6717,24 +6691,13 @@ class ChatService(
         folderRepository.deleteFolder(folderId)
     }
 
-    private fun scheduleRemovedFileCleanup(
-        conversationId: Uuid,
-        before: Conversation,
-        after: Conversation,
-    ) {
-        val candidates = removedAttachmentUrls(before, after)
+    private fun scheduleRemovedFileCleanup(committed: Conversation) {
+        val conversationId = committed.id
+        val candidates = sessions[conversationId]?.takeCommittedRemovals(committed.revision) ?: return
         if (candidates.isEmpty()) return
         appScope.launch(Dispatchers.IO) {
             try {
-                val liveSession = sessions[conversationId]
-                val persistedElsewhere = if (liveSession?.hydrated == true) {
-                    candidates.filter { url ->
-                        conversationRepo.hasFileReferenceExcludingConversation(url, conversationId)
-                    }.toSet()
-                } else {
-                    candidates.filter { url -> conversationRepo.hasFileReference(url) }.toSet()
-                }
-                var remaining = candidates - persistedElsewhere
+                val remaining = candidates.filterNot { conversationRepo.hasFileReference(it) }
                 if (remaining.isEmpty()) return@launch
 
                 // Re-read every live session + pending queue/submitting message right before
@@ -6744,25 +6707,13 @@ class ChatService(
                 val pendingMessages = liveSessions.flatMap { session ->
                     session.messageQueue.state.value.messages + listOfNotNull(session.submittingMessage)
                 }
-                remaining = unreferencedConversationAttachmentUrls(
+                val unreferenced = unreferencedConversationAttachmentUrls(
                     candidates = remaining,
                     conversations = liveSessions.map { it.state.value },
                     pendingMessages = pendingMessages,
                 )
-                if (remaining.isEmpty()) return@launch
-
-                // If the live session disappeared/replaced during the DB query, the persisted
-                // row may be the only remaining reference; fall back to the full DB check.
-                val currentLiveSession = sessions[conversationId]
-                if (currentLiveSession == null || currentLiveSession !== liveSession || !currentLiveSession.hydrated) {
-                    val persistedAnywhere = remaining.filter { url ->
-                        conversationRepo.hasFileReference(url)
-                    }.toSet()
-                    remaining = remaining - persistedAnywhere
-                }
-                if (remaining.isNotEmpty()) {
-                    filesManager.deleteChatFiles(remaining.map { it.toUri() })
-                    Log.w(TAG, "checkFilesDelete: $remaining")
+                if (unreferenced.isNotEmpty()) {
+                    filesManager.deleteChatFiles(unreferenced.map { it.toUri() })
                 }
             } catch (e: CancellationException) {
                 throw e
@@ -6843,7 +6794,7 @@ class ChatService(
                     if (!canPersistConversationSnapshot(conversationId, next)) return@withLock
                     if (!session.state.compareAndSet(current, next)) continue
                     session.hydrated = true
-                    scheduleRemovedFileCleanup(conversationId, current, next)
+                    session.trackRemovedFiles(current, next)
                 } else {
                     if (merge.rejectedStaleSnapshot) {
                         Log.w(
@@ -6913,6 +6864,7 @@ class ChatService(
             )
         }
 
+        scheduleRemovedFileCleanup(updatedConversation)
         // 删除消息或切换分支也可能解除工具审批阻塞，保存成功后重新检查队列。
         // 调度器仍会检查当前生成任务、待审批工具、暂停状态及编辑占位。
         dispatchNextQueuedMessage(conversationId)
@@ -7186,6 +7138,7 @@ class ChatService(
                 if (conversationRepo.existsConversationById(conversationId)) {
                     conversationRepo.updateConversation(updatedConversation)
                 }
+                scheduleRemovedFileCleanup(updatedConversation)
                 session.hydrated = true
                 conversationRepo.removeMessageWidgetState(conversationId, messageId)
                 // Deleting a message can remove the approval that was holding the queue back.
@@ -7249,6 +7202,7 @@ class ChatService(
             is UIMessagePart.Document -> copy(url = copyLocalFileIfNeeded(url))
             is UIMessagePart.Video -> copy(url = copyLocalFileIfNeeded(url))
             is UIMessagePart.Audio -> copy(url = copyLocalFileIfNeeded(url))
+            is UIMessagePart.Tool -> copy(output = output.map { it.copyWithForkedFileUrl(forTask) })
             else -> this
         }
     }

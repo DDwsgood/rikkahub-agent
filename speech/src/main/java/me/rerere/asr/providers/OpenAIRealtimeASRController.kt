@@ -72,6 +72,8 @@ internal data class PendingTranscription(
         awaitingCommit = awaitingCommit && serverVad,
         items = items - itemId,
     )
+
+    fun failed(itemId: String) = copy(items = items - itemId, vadStoppedItems = vadStoppedItems - itemId)
 }
 
 internal interface RealtimeStopTransport {
@@ -377,12 +379,12 @@ class OpenAIRealtimeASRController(
                 val itemId = event.optString("item_id", "default")
                 val transcript = event.optString("transcript").trim()
                 _state.update { it.copy(voiceTurn = it.voiceTurn.completed(itemId, transcript)) }
-                pending.update { it.finished(itemId) }
                 partialTranscripts.remove(itemId)
                 if (transcript.isNotEmpty()) {
                     completedTranscripts.add(transcript)
                 }
                 publishTranscript()
+                pending.update { it.finished(itemId) }
             }
 
             "conversation.item.input_audio_transcription.failed" -> {
@@ -390,7 +392,9 @@ class OpenAIRealtimeASRController(
                 val message = event.optJSONObject("error")?.optString("message") ?: "ASR transcription failed"
                 if (state.value.status == ASRStatus.Stopping) {
                     Log.w(TAG, "ASR transcription failed while stopping: $message")
-                    pending.value = PendingTranscription()
+                    partialTranscripts.remove(itemId)
+                    publishTranscript()
+                    pending.update { it.failed(itemId) }
                 } else {
                     pending.update { it.finished(itemId) }
                     setError(message)

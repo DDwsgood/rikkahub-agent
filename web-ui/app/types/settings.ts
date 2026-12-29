@@ -120,6 +120,7 @@ export interface ProviderModel {
   outputModalities?: ModelModality[];
   abilities?: ModelAbility[];
   tools?: BuiltInTool[];
+  supportsBuiltInSearch?: boolean;
   [key: string]: unknown;
 }
 

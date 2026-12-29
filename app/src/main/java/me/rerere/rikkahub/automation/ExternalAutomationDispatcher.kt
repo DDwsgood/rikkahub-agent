@@ -189,6 +189,7 @@ class ExternalAutomationDispatcher(
                     if (!requestId.isNullOrBlank()) put("request_id", requestId)
                 },
             )
+            val owner = "external:${Uuid.random()}"
             executeExternalAutomationTurn(
                 conversationId = conv.id,
                 timeoutMs = EXTERNAL_GENERATION_TIMEOUT_MS,
@@ -197,9 +198,15 @@ class ExternalAutomationDispatcher(
                         conversationId = conv.id,
                         content = listOf(UIMessagePart.Text(prompt)),
                         origin = ChatService.TurnOrigin.EXTERNAL,
-                    )
+                        turnOwnerToken = owner,
+                    ).also { turn ->
+                        turn.job?.let { job ->
+                            job.invokeOnCompletion { chatService.removeConversationReference(conv.id) }
+                            pinned = false
+                        }
+                    }
                 },
-                stopGeneration = { chatService.stopGeneration(conv.id) },
+                stopGeneration = { chatService.stopGeneration(conv.id, expectedTurnOwnerToken = owner) },
                 reportTerminal = { terminal -> reporter.report(terminal) },
             )
         } catch (c: CancellationException) {

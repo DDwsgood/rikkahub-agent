@@ -41,6 +41,7 @@ import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.buildJsonObject
 import me.rerere.ai.core.MessageRole
 import me.rerere.ai.core.Tool
+import me.rerere.ai.provider.BuiltInTools
 import me.rerere.ai.provider.CustomHeader
 import me.rerere.ai.provider.Model
 import me.rerere.ai.provider.Provider
@@ -78,6 +79,7 @@ import me.rerere.rikkahub.data.ai.tools.ToolApprovalDefaults
 import me.rerere.rikkahub.data.ai.tools.ToolInvocationContext
 import me.rerere.rikkahub.data.ai.tools.buildAssistantMemoryTools
 import me.rerere.rikkahub.data.ai.tools.resolveEffectiveBuiltInTools
+import me.rerere.rikkahub.data.ai.tools.toolsForSearchRequest
 import me.rerere.rikkahub.data.datastore.Settings
 import me.rerere.rikkahub.data.datastore.findProvider
 import me.rerere.rikkahub.data.model.Assistant
@@ -1342,7 +1344,8 @@ class GenerationLoop(
         // chat_id is 12345") without polluting the user message body — without this the
         // preamble is replayed in user history every turn, burning ~80 tokens × N turns.
         systemAddendum: String? = null,
-        overrideStableSystemPrompt: String? = null,
+        fallbackSearchTools: Collection<Tool> = emptyList(),
+        stablePromptForRequest: ((webSearch: Boolean, mediaSearch: Boolean) -> String?)? = null,
         includeProcessReporting: Boolean = true,
         allowMemoryWriteTool: Boolean = assistant.enableMemory,
         conversationSystemPrompt: String? = null,
@@ -1447,7 +1450,7 @@ class GenerationLoop(
             Log.i(TAG, "streamText: start step #$stepIndex (${model.id})")
 
             val authCheck = invocationContext?.isToolAuthorized
-            val toolsInternal = buildList {
+            val baseTools = buildList {
                 Log.i(TAG, "generateInternal: build tools($assistant)")
                 if (allowMemoryWriteTool) {
                     buildAssistantMemoryTools(
@@ -1467,6 +1470,8 @@ class GenerationLoop(
                     }
                 }
             }
+            // Pending local calls may resume without issuing a new model request.
+            var toolsInternal = toolsForSearchRequest(baseTools, fallbackSearchTools, emptySet(), authCheck)
             fun resolveTool(name: String): Tool? {
                 if (authCheck != null && !authCheck(name)) return null
                 return toolsInternal.find { it.name == name }
@@ -1603,12 +1608,15 @@ class GenerationLoop(
                             } else {
                                 model.copy(tools = effectiveBuiltInTools)
                             }
+                            toolsInternal = toolsForSearchRequest(
+                                baseTools, fallbackSearchTools, effectiveBuiltInTools, authCheck,
+                            )
                             onBeforeModelRequest()
                             generateInternal(
                                 assistant = assistant,
                                 settings = settings,
                                 systemAddendum = systemAddendum,
-                                overrideStableSystemPrompt = overrideStableSystemPrompt,
+                                stablePromptForRequest = stablePromptForRequest,
                                 includeProcessReporting = includeProcessReporting,
                                 messages = messages,
                                 onMerged = {
@@ -2319,7 +2327,7 @@ class GenerationLoop(
         assistant: Assistant,
         settings: Settings,
         systemAddendum: String? = null,
-        overrideStableSystemPrompt: String? = null,
+        stablePromptForRequest: ((webSearch: Boolean, mediaSearch: Boolean) -> String?)? = null,
         includeProcessReporting: Boolean = true,
         messages: List<UIMessage>,
         onMerged: (List<UIMessage>) -> Unit,
@@ -2347,6 +2355,12 @@ class GenerationLoop(
             // Stable system prompt: when a session provides a canonical stable blueprint
             // (Main Bot / Task Worker / Memory Curator), use it directly as the stable prefix
             // instead of burying it inside volatile systemAddendum.
+            val search = ConversationPrefixCache.SearchCapabilities(
+                builtIn = BuiltInTools.Search in model.tools,
+                local = tools.any { it.name == "search_web" },
+                media = tools.any { it.name == "search_media" },
+            )
+            val overrideStableSystemPrompt = stablePromptForRequest?.invoke(search.builtIn || search.local, search.media)
             val effectiveSystemPrompt = when {
                 !overrideStableSystemPrompt.isNullOrBlank() -> overrideStableSystemPrompt
                 assistant.allowConversationSystemPrompt && !conversationSystemPrompt.isNullOrBlank() ->
@@ -2385,6 +2399,7 @@ class GenerationLoop(
             val (stableSystem, volatileSystem) = if (prefixSnapshot != null) {
                 val wasFrozen = prefixSnapshot.pinnedSystemPromptFrozen
                 val frozen = prefixSnapshot.freezeOrGetSystemPrompt(
+                    search = search,
                     stableBuilder = {
                         systemPromptBuilder.buildSections(
                             assistantPrompt = effectiveSystemPrompt,

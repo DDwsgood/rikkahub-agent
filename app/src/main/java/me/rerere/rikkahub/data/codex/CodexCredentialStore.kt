@@ -29,6 +29,7 @@ internal class CodexCredentialStore(
     override suspend fun load(): CredentialLoadResult<CodexAccountState> = store.load()
 
     override suspend fun save(state: CodexAccountState) = store.save(state)
+    override suspend fun saveRevocation(state: CodexAccountState) = store.saveRevocation(state)
 
     override suspend fun replaceAfterUnreadable(state: CodexAccountState) =
         store.replaceAfterUnreadable(state)

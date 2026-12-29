@@ -273,7 +273,7 @@ internal suspend fun WebFileOwnershipStore.restoreExactSnapshot(
     restoreFromBackup(target, filesDir)
 }
 
-private fun isExistingUploadFile(filesDir: File, relativePath: String): Boolean {
+internal fun isExistingUploadFile(filesDir: File, relativePath: String): Boolean {
     val canonical = normalizeUploadPathOrNull(relativePath) ?: return false
     return runCatching {
         WorkspaceSafeFiles.statEntryNoFollow(filesDir, canonical).isRegularFile

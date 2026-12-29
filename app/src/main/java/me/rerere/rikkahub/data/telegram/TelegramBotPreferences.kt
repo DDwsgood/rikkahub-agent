@@ -83,6 +83,17 @@ class TelegramBotPreferences internal constructor(
 
     suspend fun current(): TelegramBotConfig = flow.first()
 
+    internal suspend fun disableIfCurrent(expectedToken: String): Boolean {
+        var disabled = false
+        store.edit { p ->
+            if (p[K_TOKEN] == expectedToken && p[K_ENABLED] == true) {
+                p[K_ENABLED] = false
+                disabled = true
+            }
+        }
+        return disabled
+    }
+
     suspend fun update(fn: (TelegramBotConfig) -> TelegramBotConfig) {
         store.edit { p ->
             val cur = readConfig(p)

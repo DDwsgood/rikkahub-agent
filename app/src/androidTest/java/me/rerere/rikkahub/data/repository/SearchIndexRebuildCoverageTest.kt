@@ -80,7 +80,8 @@ class SearchIndexRebuildCoverageTest {
         val nodeId = Uuid.random().toString()
         val stale = UIMessage(role = MessageRole.USER, parts = listOf(UIMessagePart.Text("stalebranchtoken")))
         val selected = UIMessage(role = MessageRole.USER, parts = listOf(UIMessagePart.Text("selectedbranchtoken")))
-        insertConversation(visibleId, assistantId, "Visible")
+        // Malformed optional metadata must not skip the selected message or force a retry.
+        insertConversation(visibleId, assistantId, "Visible", chatSuggestions = "invalid-json")
         database.messageNodeDao().insert(
             MessageNodeEntity(
                 id = nodeId,
@@ -206,7 +207,7 @@ class SearchIndexRebuildCoverageTest {
         assertTrue(databaseFile.exists())
     }
 
-    private suspend fun insertConversation(id: String, assistantId: String, title: String) {
+    private suspend fun insertConversation(id: String, assistantId: String, title: String, chatSuggestions: String = "[]") {
         database.conversationDao().insert(
             ConversationEntity(
                 id = id,
@@ -215,7 +216,7 @@ class SearchIndexRebuildCoverageTest {
                 nodes = "[]",
                 createAt = 1,
                 updateAt = 2,
-                chatSuggestions = "[]",
+                chatSuggestions = chatSuggestions,
                 isPinned = false,
             )
         )

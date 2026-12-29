@@ -372,7 +372,8 @@ class RuntimeConcurrencyFixTest {
                 heartbeatAtMs = 1L,
             )
         )
-        repo.updateProgress(taskId, tripCount = 2, tokensIn = 77L, tokensOut = 33L)
+        repo.updateProgress(taskId, tripCount = 2, tokensIn = 77L, tokensOut = 33L, runId = runId)
+        repo.updateProgress(taskId, tripCount = 99, tokensIn = 88L, tokensOut = 44L, runId = "previous")
         val row = runDao.getById(runId)!!
         assertTrue("updateProgress must refresh the linked agent_runs heartbeat", (row.heartbeatAtMs ?: 0L) > 1L)
         assertEquals(2, repo.getById(taskId)!!.tripCount)
@@ -629,8 +630,10 @@ class RuntimeConcurrencyFixTest {
             tokensIn: Long,
             tokensOut: Long,
             updatedAtMs: Long,
+            runId: String?,
         ) {
             rows.computeIfPresent(conversationId) { _, old ->
+                if (old.agentRunId != runId) return@computeIfPresent old
                 old.copy(tripCount = tripCount, tokensIn = tokensIn, tokensOut = tokensOut, updatedAtMs = updatedAtMs)
             }
             publish()

@@ -37,6 +37,33 @@ import kotlin.time.Duration.Companion.seconds
  *  - permission markers stay active until the generation can no longer issue tools.
  */
 class ExternalAutomationRunTest {
+    @Test
+    fun `timeout reports while a non cooperative worker retains its mark until exit`() = runTest {
+        val id = Uuid.random()
+        val release = CompletableDeferred<Unit>()
+        val worker = launch(start = CoroutineStart.UNDISPATCHED) {
+            kotlinx.coroutines.withContext(kotlinx.coroutines.NonCancellable) { release.await() }
+        }
+        val reports = mutableListOf<ExternalAutomationTerminal>()
+        try {
+            withTimeout(6_000L) {
+                executeExternalAutomationTurn(
+                    conversationId = id,
+                    timeoutMs = 10,
+                    startTurn = { SendMessageTurn(CompletableDeferred(), worker) },
+                    stopGeneration = { release.await() },
+                    reportTerminal = { reports += it },
+                )
+            }
+            assertEquals(externalTimeoutTerminal(10), reports.single())
+            assertTrue(HeadlessConversations.isHeadless(id))
+        } finally {
+            release.complete(Unit)
+            worker.join()
+        }
+        assertFalse(HeadlessConversations.isHeadless(id))
+    }
+
 
     // ---- Result / exception / timeout mapping ----
 

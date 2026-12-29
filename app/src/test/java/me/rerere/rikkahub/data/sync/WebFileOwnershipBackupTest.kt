@@ -182,10 +182,12 @@ class WebFileOwnershipBackupTest {
         val filesDir = context.filesDir
         val upload = File(filesDir, "upload").apply { mkdirs() }
         File(upload, "keep.png").writeText("keep")
+        File(upload, "old.txt").writeText("previous Web upload")
         val keepOwner = Uuid.random()
         val ownership = FakeOwnershipStore(
             linkedMapOf(
                 "upload/keep.png" to keepOwner,
+                "upload/old.txt" to keepOwner,
                 "upload/stale.png" to Uuid.random(),
             ),
         )
@@ -204,6 +206,27 @@ class WebFileOwnershipBackupTest {
         assertEquals("old", File(upload, "old.txt").readText())
         assertEquals("keep", File(upload, "keep.png").readText())
         assertEquals(mapOf("upload/keep.png" to keepOwner), ownership.owners)
+    }
+
+    @Test
+    fun `ownership metadata cannot grant access to an existing file without its payload`() = runBlocking {
+        val root = temp.newFolder("metadata-only")
+        val context = fakeContext(root)
+        val upload = File(context.filesDir, "upload").apply { mkdirs() }
+        File(upload, "private.txt").writeText("private")
+        val ownership = FakeOwnershipStore()
+        val archive = zip(
+            "ownership.zip",
+            WEB_FILE_OWNERSHIP_ARCHIVE_ENTRY to WebFileOwnershipCodec.encode(
+                JsonInstant, mapOf("upload/private.txt" to Uuid.random()),
+            ).toByteArray(),
+        )
+        withManager(root, ownership) { manager ->
+            manager.stageRestore(archive, includeDatabase = false, includeFiles = true, includeSettings = false)
+        }
+        assertTrue(BackupManager.applyPendingRestore(context, JsonInstant, ownership))
+        assertTrue(ownership.owners.isEmpty())
+        assertEquals("private", File(upload, "private.txt").readText())
     }
 
     @Test

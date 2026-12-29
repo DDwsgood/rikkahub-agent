@@ -39,10 +39,12 @@ class FilesRoutesUploadTest {
     val tmp = TemporaryFolder()
 
     private class FakeDao : ManagedFileDAO {
+        var onInserted: () -> Unit = {}
         val rows = linkedMapOf<Long, ManagedFileEntity>()
         override suspend fun insert(file: ManagedFileEntity): Long {
             val id = (rows.keys.maxOrNull() ?: 0L) + 1
             rows[id] = file.copy(id = id)
+            onInserted()
             return id
         }
         override suspend fun update(file: ManagedFileEntity) { rows[file.id] = file }
@@ -142,6 +144,24 @@ class FilesRoutesUploadTest {
             block(fixture)
         } finally {
             fixture.close()
+        }
+    }
+
+    @Test
+    fun `cancel during insert rolls back before ownership handoff`() = runBlocking {
+        withFixture { f ->
+            val request = launch {
+                val requestJob = coroutineContext[Job]!!
+                f.dao.onInserted = { requestJob.cancel() }
+                handleUploadRequest(Semaphore(1), Mutex(), { parts("a.txt") }, f.filesManager, f.context, f.access) {
+                    error("cancelled request must not respond")
+                }
+            }
+            request.join()
+            assertTrue(request.isCancelled)
+            assertTrue(f.dao.rows.isEmpty())
+            assertTrue(f.uploadDirFiles().isEmpty())
+            assertTrue(f.ownership.owners.isEmpty())
         }
     }
 

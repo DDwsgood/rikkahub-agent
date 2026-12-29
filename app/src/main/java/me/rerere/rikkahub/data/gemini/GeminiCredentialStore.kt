@@ -27,6 +27,7 @@ internal class GeminiCredentialStore(
     override suspend fun load(): CredentialLoadResult<GeminiAccountState> = store.load()
 
     override suspend fun save(state: GeminiAccountState) = store.save(state)
+    override suspend fun saveRevocation(state: GeminiAccountState) = store.saveRevocation(state)
 
     override suspend fun replaceAfterUnreadable(state: GeminiAccountState) =
         store.replaceAfterUnreadable(state)

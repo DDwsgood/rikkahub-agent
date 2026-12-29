@@ -99,8 +99,10 @@ internal suspend fun cleanupFailedInteractivePrompt(
     cleanupToken: () -> Unit,
     notifyUser: suspend () -> Unit,
     cancelPendingTool: suspend () -> Unit,
+    claimPending: () -> Boolean = { true },
 ): Boolean {
-    cleanupToken()
+    // Authorization may itself depend on the pending entry. Check it before removal, then
+    // claim by identity so a stale sender cannot cancel a replacement or revoke its token.
     val stillAuthorized = try {
         authorized()
     } catch (e: CancellationException) {
@@ -108,6 +110,8 @@ internal suspend fun cleanupFailedInteractivePrompt(
     } catch (_: Throwable) {
         false
     }
+    if (!claimPending()) return false
+    cleanupToken()
     if (!stillAuthorized) return false
     try {
         notifyUser()
@@ -173,7 +177,7 @@ internal suspend fun applyTelegramClarifyTextPromptResult(
     authorized: suspend () -> Boolean,
     deleteMessage: suspend (Long) -> Unit,
     setAwaitingText: (Boolean) -> Unit,
-    removePending: () -> Unit,
+    removePending: () -> Boolean,
     cleanupToken: () -> Unit,
     notifyUser: suspend () -> Unit,
     cancelPendingTool: suspend () -> Unit,
@@ -189,8 +193,7 @@ internal suspend fun applyTelegramClarifyTextPromptResult(
                 // Best-effort orphan cleanup.
             }
             setAwaitingText(false)
-            removePending()
-            cleanupToken()
+            if (removePending()) cleanupToken()
             false
         } else {
             setAwaitingText(true)
@@ -200,9 +203,9 @@ internal suspend fun applyTelegramClarifyTextPromptResult(
     is TelegramPromptDelivery.Failed -> {
         setAwaitingText(false)
         onFailure(delivery)
-        removePending()
         cleanupFailedInteractivePrompt(
             authorized = authorized,
+            claimPending = removePending,
             cleanupToken = cleanupToken,
             notifyUser = notifyUser,
             cancelPendingTool = cancelPendingTool,

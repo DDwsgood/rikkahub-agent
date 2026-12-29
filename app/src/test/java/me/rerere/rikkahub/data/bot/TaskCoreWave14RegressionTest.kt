@@ -786,6 +786,7 @@ class TaskCoreWave14RegressionTest {
         val parentId = Uuid.random()
         HeadlessConversations.markBrowserHeadless(parentId)
         val releaseStuckWorker = CompletableDeferred<Unit>()
+        val oldExit = CompletableDeferred<Unit>()
         try {
             val (taskId, oldRunId, oldRow) = harness.seedTerminalTask(parentId)
             val engine = harness.newEngine()
@@ -793,12 +794,13 @@ class TaskCoreWave14RegressionTest {
             engine.stopGenerationForTest = {}
             val started = CompletableDeferred<Unit>()
             engine.taskTurnExecutorForTest = {
+                currentCoroutineContext()[Job]!!.invokeOnCompletion { oldExit.complete(Unit) }
                 started.complete(Unit)
                 // Non-cooperative worker: ignores cancellation so join must time out.
                 kotlinx.coroutines.withContext(kotlinx.coroutines.NonCancellable) {
                     releaseStuckWorker.await()
                 }
-                null
+                throw CancellationException("old worker finally stopped")
             }
             assertEquals(SteerTaskOutcome.Steered, engine.steerTaskDetailed(taskId, "stuck"))
             withTimeout(2_000L) { started.await() }
@@ -810,6 +812,23 @@ class TaskCoreWave14RegressionTest {
             assertEquals(AgentRunStatus.cancelled.name, harness.runRepo.getById(newRunId)?.status)
             assertEquals(oldRow, harness.runRepo.getById(oldRunId))
             assertFalse("timed-out worker must be detached so it cannot block resume", engine.isTaskActive(taskId))
+
+            val resumed = CompletableDeferred<Unit>()
+            engine.taskTurnExecutorForTest = {
+                resumed.complete(Unit)
+                kotlinx.coroutines.awaitCancellation()
+            }
+            assertEquals(SteerTaskOutcome.Steered, engine.steerTaskDetailed(taskId, "second"))
+            withTimeout(2_000L) { resumed.await() }
+            harness.coordinator.registerToolApprovalWait(taskId, "second", "probe", "{}")
+            val resumedRow = harness.taskRepo.getById(taskId)
+            harness.taskRepo.updateProgress(taskId, 100, 200L, 300L, newRunId)
+            releaseStuckWorker.complete(Unit)
+            withTimeout(2_000L) { oldExit.await() }
+            assertEquals("tool_second", harness.coordinator.getPending(taskId)?.id)
+            assertEquals(resumedRow, harness.taskRepo.getById(taskId))
+            assertTrue(engine.isTaskActive(taskId))
+            assertTrue(engine.cancelTask(taskId))
         } finally {
             releaseStuckWorker.complete(Unit)
             HeadlessConversations.unmark(parentId)
@@ -1350,8 +1369,10 @@ class TaskCoreWave14RegressionTest {
             tokensIn: Long,
             tokensOut: Long,
             updatedAtMs: Long,
+            runId: String?,
         ) {
             rows.computeIfPresent(conversationId) { _, old ->
+                if (old.agentRunId != runId) return@computeIfPresent old
                 old.copy(tripCount = tripCount, tokensIn = tokensIn, tokensOut = tokensOut, updatedAtMs = updatedAtMs)
             }
             publish()

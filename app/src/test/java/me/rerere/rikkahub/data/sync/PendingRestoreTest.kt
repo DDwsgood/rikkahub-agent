@@ -5,6 +5,7 @@ import kotlinx.serialization.SerializationException
 import me.rerere.rikkahub.data.files.WEB_FILE_OWNERSHIP_ARCHIVE_ENTRY
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertThrows
 import org.junit.Assert.assertTrue
 import org.junit.Rule
@@ -312,6 +313,20 @@ class PendingRestoreTest {
         assertFalse(File(temporary.root, "restore/pending").exists())
     }
 
+    @Test fun snapshotFailureOnResumeKeepsJournalAndBlocksStartup() = runBlocking {
+        stageFull(restore(), withOwnership = true)
+        val crash = runCatching {
+            restore().applyWithOwnership(restoreOwnership = { throw AssertionError("process interrupted") }) {}
+        }.exceptionOrNull()
+        assertTrue(crash is AssertionError)
+        val failure = runCatching {
+            restore().applyWithOwnership(prepareInstall = { throw IOException("snapshot unavailable") }) {}
+        }.exceptionOrNull()
+        assertTrue(failure is RestoreRecoveryRequiredException)
+        assertTrue(restore().hasPending())
+        assertEquals("new database", database().readText())
+    }
+
     @Test fun legacyBackupWithoutOwnershipRestoresSettingsFilesAndDatabase() = runBlocking {
         write(database(), "old database")
         write(File(temporary.root, "files/upload/photo"), "old photo")
@@ -320,7 +335,7 @@ class PendingRestoreTest {
         var owners = "old owners"
         var ownershipCalled = false
         val applied = restore().applyWithOwnership(
-            restoreOwnership = { ownershipCalled = true },
+            restoreOwnership = { assertNull(it); ownershipCalled = true },
             rollbackOwnership = { owners = "rollback must not run" },
             rollbackSettings = { settings = "rollback must not run" },
         ) { json -> settings = json }
@@ -330,7 +345,7 @@ class PendingRestoreTest {
         assertEquals("new photo", File(temporary.root, "files/upload/photo").readText())
         assertEquals("new settings", settings)
         assertEquals("old owners", owners)
-        assertFalse(ownershipCalled)
+        assertTrue(ownershipCalled)
         assertFalse(File(temporary.root, "restore/pending").exists())
     }
 
@@ -377,7 +392,7 @@ class PendingRestoreTest {
             restore().applyWithOwnership(
                 restoreOwnership = { ownershipJson ->
                     observedContent = File(temporary.root, "files/upload/photo").readText()
-                    assertTrue(ownershipJson.contains("\"owners\""))
+                    assertTrue(requireNotNull(ownershipJson).contains("\"owners\""))
                     throw IOException("prefs commit failed")
                 }
             ) { error("Settings must not be applied after ownership failure") }

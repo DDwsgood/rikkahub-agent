@@ -177,7 +177,8 @@ for concurrent scripts prefer the per-request file name or use the host scripts.
   Paths are canonicalized; other paths are rejected.
 - Max size 512 KiB, enforced with a bounded stream read (no read-all-then-check TOCTOU); JSON
   must be an object; unknown top-level keys are ignored.
-- `deleteSource` boolean extra defaults to `true`: the allowed canonical source path is tracked
+- `deleteSource` defaults to `false` for manual imports. `push_config.py` explicitly passes
+  `true` for its staged copy. When enabled, the allowed canonical source path is tracked
   before size/read/JSON checks, so empty, oversized (>512 KiB), read-failure, invalid-JSON,
   validation, workspace-resolution, and persistence failures all delete the source config file
   (the host script also removes it in `finally` and cleanup handlers). A disallowed/not-found path
@@ -727,9 +728,9 @@ no longer needed.
   apps, but platform/privileged components or an app explicitly granted it via ADB `pm grant`
   can invoke it (same trust boundary as adb itself). It only exposes the five fixed actions
   above; there is no arbitrary shell or arbitrary file read/write action.
-- Config import accepts only app-local external/internal files and Download; source config is
-  deleted by default, including on parse/validation/persistence failures (fail-safe key cleanup;
-  `deleteSource=false` retains it for debugging). If you pass `deleteSource=false`, or a push
+- Config import accepts only app-local external/internal files and Download. The push script
+  requests deletion even on parse/validation/persistence failures. Manual imports retain the
+  source unless you specify `deleteSource=true`. If you retain the source, or a push
   process is killed before its cleanup runs, you are responsible for removing the key-bearing
   file from the test device (section 5 lists the external/internal paths). Config path
   canonicalization is the security check; a narrow local symlink-swap TOCTOU between

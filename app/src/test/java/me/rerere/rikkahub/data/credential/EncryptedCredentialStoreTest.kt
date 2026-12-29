@@ -115,6 +115,20 @@ class EncryptedCredentialStoreTest {
     private fun backup(dir: File) = File(dir, "creds.enc.bak")
 
     @Test
+    fun `revocation survives primary loss and retires interrupted backups`() = runBlocking {
+        val dir = newDir()
+        val store = newStore(primary(dir))
+        store.save("A,B")
+        primary(dir).copyTo(File(dir, "creds.enc.tmp"))
+        primary(dir).copyTo(File(dir, "creds.enc.bak.old-1"))
+        store.saveRevocation("B")
+        assertFalse(File(dir, "creds.enc.tmp").exists())
+        assertFalse(File(dir, "creds.enc.bak.old-1").exists())
+        assertTrue(primary(dir).delete())
+        assertEquals("B", (store.load() as CredentialLoadResult.Loaded).state)
+    }
+
+    @Test
     fun `absent is returned only when no credential files exist`() = runBlocking {
         val dir = newDir()
         val keys = TestKeyProvider(initialKey = null)

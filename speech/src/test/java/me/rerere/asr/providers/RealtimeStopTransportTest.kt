@@ -21,6 +21,16 @@ import org.junit.Test
 import java.util.concurrent.atomic.AtomicBoolean
 
 class RealtimeStopTransportTest {
+    @Test
+    fun `failed item cannot settle another item or pending final commit`() {
+        val pending = PendingTranscription(awaitingCommit = true, items = setOf("a", "b"), serverVad = true)
+        val after = pending.failed("a")
+        assertEquals(setOf("b"), after.items)
+        assertTrue(after.awaitingCommit)
+        assertFalse(after.finished("b").isSettled)
+        assertTrue(after.finished("b").committed("c").finished("c").isSettled)
+    }
+
     private class RecordingTransport(
         private val onSend: (String) -> Boolean = { true },
     ) : RealtimeStopTransport {

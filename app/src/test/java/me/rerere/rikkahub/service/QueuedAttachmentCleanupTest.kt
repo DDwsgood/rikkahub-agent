@@ -1,5 +1,6 @@
 package me.rerere.rikkahub.service
 
+import kotlinx.coroutines.runBlocking
 import me.rerere.ai.core.MessageRole
 import me.rerere.ai.ui.UIMessage
 import me.rerere.ai.ui.UIMessagePart
@@ -14,6 +15,20 @@ import kotlin.uuid.Uuid
 class QueuedAttachmentCleanupTest {
     private val image = UIMessagePart.Image("file:///upload/image.png")
     private val video = UIMessagePart.Video("file:///upload/video.mp4")
+
+    @Test
+    fun `only a committed revision releases removed attachments for reference checks`() = runBlocking {
+        val before = Conversation(
+            assistantId = Uuid.random(),
+            messageNodes = listOf(MessageNode(messages = listOf(UIMessage(role = MessageRole.USER, parts = listOf(image))))),
+        )
+        val session = ConversationSession(before.id, before, this, onIdle = {})
+        val after = before.copy(revision = 1, messageNodes = emptyList())
+        session.trackRemovedFiles(before, after)
+        assertTrue(session.takeCommittedRemovals(before.revision).isEmpty())
+        assertEquals(setOf(image.url), session.takeCommittedRemovals(after.revision))
+        assertTrue(session.takeCommittedRemovals(after.revision).isEmpty())
+    }
 
     @Test
     fun `revoking a message cleans only local attachments and deduplicates URLs`() {

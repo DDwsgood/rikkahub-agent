@@ -18,6 +18,7 @@ import me.rerere.rikkahub.service.SendMessageTurn
  * timeout path, terminal message, and tests agree.
  */
 internal const val EXTERNAL_GENERATION_TIMEOUT_MS = 15L * 60_000L
+internal const val EXTERNAL_CLEANUP_TIMEOUT_MS = 2_000L
 
 /**
  * The single terminal view of an external automation run, shared by the agent_runs ledger
@@ -103,26 +104,25 @@ internal fun externalTerminalForException(t: Throwable): ExternalAutomationTermi
 }
 
 /**
- * Stops the owned generation and waits until the ChatService job has fully exited. Runs
- * under [NonCancellable] so neither timeout cleanup nor cancellation of the dispatcher
- * coroutine can leave the generation writing to the conversation in the background.
+ * Give stop and job cleanup independent budgets. A detached job retains its resources
+ * until its completion callback runs.
  */
 internal suspend fun stopExternalGeneration(
     turnJob: Job?,
     stopGeneration: suspend () -> Unit,
 ) {
     withContext(NonCancellable) {
-        runCatching { stopGeneration() }
+        runCatching { withTimeoutOrNull(EXTERNAL_CLEANUP_TIMEOUT_MS) { stopGeneration() } }
         val job = turnJob ?: return@withContext
         job.cancel(CancellationException("External automation generation stopped"))
-        runCatching { job.join() }
+        withTimeoutOrNull(EXTERNAL_CLEANUP_TIMEOUT_MS) { job.join() }
     }
 }
 
 /**
  * Awaits the REAL [SendMessageResult] instead of inferring completion from the generation
  * job turning null (a swallowed provider error also turns the job null). On timeout the
- * owned generation is stopped and joined, never detached. A result that completed
+ * owned generation is cancelled and given a bounded grace period. A result that completed
  * concurrently with the deadline wins instead of being misreported as a timeout.
  */
 internal suspend fun awaitExternalGeneration(
@@ -135,14 +135,14 @@ internal suspend fun awaitExternalGeneration(
     } else {
         withTimeoutOrNull(timeoutMs) { turn.result.await() }
     }
-    if (result != null) {
-        withContext(NonCancellable) { turn.job?.join() }
-        return ExternalGenerationOutcome.Completed(result)
-    }
-    if (turn.result.isCompleted) {
-        val late = turn.result.await()
-        withContext(NonCancellable) { turn.job?.join() }
-        return ExternalGenerationOutcome.Completed(late)
+    val completed = result ?: if (turn.result.isCompleted) turn.result.await() else null
+    if (completed != null) {
+        turn.job?.let { job ->
+            if (withTimeoutOrNull(EXTERNAL_CLEANUP_TIMEOUT_MS) { job.join() } == null) {
+                job.cancel(CancellationException("External automation cleanup timed out"))
+            }
+        }
+        return ExternalGenerationOutcome.Completed(completed)
     }
     stopExternalGeneration(turn.job, stopGeneration)
     return ExternalGenerationOutcome.TimedOut
@@ -169,7 +169,6 @@ internal suspend fun executeExternalAutomationTurn(
     unmarkHeadless: (Uuid) -> Unit = { HeadlessConversations.unmark(it) },
 ) {
     markHeadless(conversationId)
-    var marked = true
     var turn: SendMessageTurn? = null
     try {
         val started = startTurn()
@@ -192,9 +191,11 @@ internal suspend fun executeExternalAutomationTurn(
             reportTerminal(externalTerminalForException(t))
         }
     } finally {
-        if (marked) {
-            marked = false
-            withContext(NonCancellable) { unmarkHeadless(conversationId) }
+        val job = turn?.job
+        if (job != null && !job.isCompleted) {
+            job.invokeOnCompletion { unmarkHeadless(conversationId) }
+        } else {
+            unmarkHeadless(conversationId)
         }
     }
 }

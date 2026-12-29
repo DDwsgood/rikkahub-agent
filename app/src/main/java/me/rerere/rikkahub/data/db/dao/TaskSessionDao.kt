@@ -93,8 +93,13 @@ interface TaskSessionDao {
     )
     suspend fun listAwaitingTasks(): List<TaskSessionEntity>
 
-    @Query("UPDATE task_sessions SET trip_count = :tripCount, tokens_in = :tokensIn, tokens_out = :tokensOut, updated_at_ms = :updatedAtMs WHERE conversation_id = :conversationId")
-    suspend fun updateProgress(conversationId: String, tripCount: Int, tokensIn: Long, tokensOut: Long, updatedAtMs: Long)
+    @Query(
+        "UPDATE task_sessions SET trip_count = :tripCount, tokens_in = :tokensIn, tokens_out = :tokensOut, " +
+            "updated_at_ms = :updatedAtMs WHERE conversation_id = :conversationId AND agent_run_id IS :runId"
+    )
+    suspend fun updateProgress(
+        conversationId: String, tripCount: Int, tokensIn: Long, tokensOut: Long, updatedAtMs: Long, runId: String?,
+    )
 
     @Query("UPDATE task_sessions SET status = :status, summary = :summary, pending_request_json = NULL, updated_at_ms = :updatedAtMs, finished_at_ms = :finishedAtMs WHERE conversation_id = :conversationId")
     suspend fun markFinished(conversationId: String, status: String, summary: String?, updatedAtMs: Long, finishedAtMs: Long)

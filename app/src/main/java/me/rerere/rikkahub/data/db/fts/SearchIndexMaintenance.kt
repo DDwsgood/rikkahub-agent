@@ -20,7 +20,6 @@ import me.rerere.rikkahub.data.db.AppDatabase
 import me.rerere.rikkahub.data.db.dao.ConversationDAO
 import me.rerere.rikkahub.data.db.dao.FavoriteDAO
 import me.rerere.rikkahub.data.db.dao.MessageNodeDAO
-import me.rerere.rikkahub.data.repository.conversationEntityToConversationModel
 import me.rerere.rikkahub.data.repository.loadMessageNodesLocked
 import java.util.concurrent.atomic.AtomicLong
 import java.util.concurrent.atomic.AtomicReference
@@ -550,9 +549,9 @@ class SearchIndexMaintenance(
                 database.withTransaction {
                     val entity = conversationDAO.getConversationById(id) ?: return@withTransaction
                     val nodes = loadMessageNodesLocked(id, messageNodeDAO, favoriteDAO)
-                    val conversation = conversationEntityToConversationModel(entity, nodes)
-                    // Transaction-inner write: do not switch dispatchers (see MessageFtsManager).
-                    messageFtsManager.indexConversationLocked(conversation)
+                    // Suggestions, folder IDs and prompt metadata are not part of the index.
+                    // A damaged optional field must not trigger another full rebuild at startup.
+                    messageFtsManager.indexMessagesLocked(entity.id, entity.title, entity.updateAt, nodes)
                     indexedIds += entity.id
                 }
             } catch (e: CancellationException) {

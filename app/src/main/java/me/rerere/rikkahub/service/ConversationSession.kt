@@ -13,6 +13,7 @@ import kotlinx.coroutines.flow.getAndUpdate
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import me.rerere.ai.ui.UIMessage
 import me.rerere.ai.ui.UIMessagePart
 import me.rerere.rikkahub.data.model.Conversation
@@ -36,6 +37,23 @@ class ConversationSession(
     // 会话状态
     val state = MutableStateFlow(initial)
     val messageQueue = MessageQueue()
+    private val removedAttachments = mutableMapOf<String, Long>()
+
+    internal fun trackRemovedFiles(before: Conversation, after: Conversation) {
+        val removed = removedAttachmentUrls(before, after)
+        if (removed.isEmpty()) return
+        synchronized(removedAttachments) {
+            removed.forEach { url ->
+                removedAttachments[url] = maxOf(removedAttachments[url] ?: Long.MIN_VALUE, after.revision)
+            }
+        }
+    }
+
+    internal fun takeCommittedRemovals(revision: Long): Set<String> = synchronized(removedAttachments) {
+        val ready = removedAttachments.filterValues { it <= revision }.keys
+        removedAttachments.keys.removeAll(ready)
+        ready
+    }
 
     // 从队列取出到写入会话历史之间，附件仍需作为有效引用保留。
     @Volatile
@@ -147,6 +165,22 @@ class ConversationSession(
     @Volatile
     var generationNumber = 0L
         private set
+
+    /** Stop may cancel the collector while a background snapshot still owns the write lock. */
+    internal suspend fun finishStreamWrite(
+        mutex: Mutex,
+        expectedGeneration: Long,
+        currentSession: () -> ConversationSession?,
+        write: suspend () -> Conversation,
+    ): Conversation? = withContext(NonCancellable) {
+        mutex.withLock {
+            if (currentSession() !== this@ConversationSession || generationNumber != expectedGeneration) {
+                return@withLock null
+            }
+            write()
+        }
+    }
+
     val isGenerating: Boolean get() = _generationJob.value?.isActive == true
     val isInUse: Boolean
         get() = synchronized(this) {

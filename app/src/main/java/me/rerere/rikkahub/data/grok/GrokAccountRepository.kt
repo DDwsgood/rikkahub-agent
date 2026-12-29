@@ -54,7 +54,7 @@ class GrokAccountRepository internal constructor(
             } catch (t: Exception) {
                 CredentialLog.warn(TAG, "Failed to load Grok credentials", t)
                 _credentialStatus.value = CredentialStatus.Unreadable(CredentialFailure.IO)
-                loaded = true
+                loaded = false
             }
         }
     }
@@ -103,7 +103,8 @@ class GrokAccountRepository internal constructor(
                     )
                 }
             }
-            loaded = true
+            loaded = result !is CredentialLoadResult.Unreadable ||
+                (result.failure != CredentialFailure.IO && result.failure != CredentialFailure.KEY_UNAVAILABLE)
         }
     }
 
@@ -129,6 +130,7 @@ class GrokAccountRepository internal constructor(
 
     suspend fun saveLogin(tokenJson: String): GrokAccount = mutex.withLock {
         ensureLoaded()
+        if (!loaded) ensureReadable()
         val token = json.parseToJsonElement(tokenJson).jsonObject
         val accessToken = token["access_token"]?.jsonPrimitive?.contentOrNull
             ?: error("Missing access token")
@@ -408,6 +410,10 @@ class GrokAccountRepository internal constructor(
         try {
             if (replaceUnreadable) {
                 store.replaceAfterUnreadable(newState)
+            } else if (state.accounts.any { old ->
+                    newState.accounts.none { it.id == old.id && (!old.enabled || it.enabled) }
+                }) {
+                store.saveRevocation(newState)
             } else {
                 store.save(newState)
             }

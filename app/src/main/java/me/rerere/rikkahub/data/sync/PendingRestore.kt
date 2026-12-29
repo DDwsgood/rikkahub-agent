@@ -76,7 +76,8 @@ internal class PendingRestore(
 
     suspend fun applyWithOwnership(
         beforeCommit: () -> Unit = {},
-        restoreOwnership: suspend (String) -> Unit = {},
+        prepareInstall: suspend (Set<String>) -> Unit = {},
+        restoreOwnership: suspend (String?) -> Unit = {},
         rollbackOwnership: suspend () -> Unit = {},
         rollbackSettings: suspend () -> Unit = {},
         rollbackOnCommitFailure: Boolean = true,
@@ -87,7 +88,8 @@ internal class PendingRestore(
         if (!pending.isDirectory) return false
 
         val journal = File(pending, "journal.json")
-        val entries = if (journal.exists()) {
+        val resuming = journal.exists()
+        val entries = if (resuming) {
             try {
                 Json.decodeFromString<List<RestoreEntry>>(journal.readText())
             } catch (e: Exception) {
@@ -119,13 +121,14 @@ internal class PendingRestore(
         var ownershipAttempted = false
         var settingsAttempted = false
         val hasInstalledDatabase = entries.any { it.install && it.path == "database/${databaseFile.name}" }
-        // A missing payload source means an earlier process already installed some entries.
-        // In-flight snapshots of settings/ownership would describe the new state, so rolling
-        // back with them could mix new settings with old files; fail closed for recovery instead.
-        val resumedInstall = entries.any { entry ->
-            entry.install && !File(pending, "payload/${entry.path}").exists()
-        }
         try {
+            val uploads = entries.asSequence()
+                .filter { it.install && it.path.startsWith("files/upload/") }
+                .map { it.path.removePrefix("files/") }
+                .toSet()
+            // A previous process may already have moved originals or changed preferences.
+            // Snapshot failures must be handled under the same recovery guard as installation.
+            prepareInstall(uploads)
             entries.forEach { entry ->
                 val target = targetFile(entry.path)
                 val original = File(pending, "originals/${entry.path}")
@@ -138,14 +141,11 @@ internal class PendingRestore(
                     if (entry.install) move(source, target)
                 }
             }
-            // Ownership is applied after files are installed so it can prune entries whose
-            // files are missing, and BEFORE settings so an ownership failure leaves settings
-            // untouched. Legacy backups without ownership metadata simply skip this step
-            // (fail-closed on old files).
+            // Even a legacy archive must revoke grants attached to the replaced paths.
             val ownership = File(pending, WEB_FILE_OWNERSHIP_ARCHIVE_ENTRY)
-            if (ownership.isFile) {
+            if (uploads.isNotEmpty() || ownership.isFile) {
                 ownershipAttempted = true
-                restoreOwnership(ownership.readText())
+                restoreOwnership(ownership.takeIf { it.isFile }?.readText())
             }
             val settings = File(pending, "settings.json")
             if (settings.isFile) {
@@ -158,7 +158,7 @@ internal class PendingRestore(
                 beforeCommit()
             }
         } catch (e: Exception) {
-            if (rollbackOnCommitFailure && resumedInstall) {
+            if (rollbackOnCommitFailure && resuming) {
                 throw RestoreRecoveryRequiredException(
                     "Backup restore failed while resuming an interrupted installation; live data may be inconsistent",
                     e,

@@ -2871,7 +2871,7 @@
   <string name="setting_bot_profile_models_compaction_desc">管理主力 / 輕量 / 深度三檔模型與長對話自動整理閾值</string>
   <string name="setting_cap_pack_workspace_title">Workspace 沙箱工作區</string>
   <string name="setting_cap_pack_workspace_desc">持久化 PRoot Linux 工作區（/workspace）、檔案讀寫，以及完整的 Python / Node / Shell 工具鏈（bash、git、rg、fd、jq、curl、ssh、zip、uv 等）</string>
-  <string name="setting_cap_pack_workspace_scratch_hint">未啟用此包時，任務 worker 僅在綁定工作區已就緒時可能取得臨時 shell：具備相同的完整 workspace 工具鏈，/etc、/opt、/usr/local、/var、/tmp、/root、/home 等為任務私有；宿主 /proc 與 /sys 已隱藏，/dev 僅暴露安全基礎裝置（無 /dev/fd）。不能存取 /workspace 或 /sdcard 資料；/usr、/bin、/sbin、/lib、/lib64 等共享系統工具鏈目錄可讀寫，請勿修改。會預置 Alpine apk 公鑰，但 apt 寫入共享的 /usr 與 /var（非任務私有），全域 npm/pip/cargo 安裝不保證與工作區工具一致。</string>
+  <string name="setting_cap_pack_workspace_scratch_hint">關閉後，所有任務都無法使用持久工作區或臨時 shell。開啟後，若綁定的工作區已就緒，未獲工作區授權的任務可使用臨時 shell。它無法存取 /workspace 和 /sdcard，但可讀寫 /usr、/bin 等共用系統工具目錄。</string>
   <string name="setting_cap_pack_browser_title">瀏覽器深度互動</string>
   <string name="setting_cap_pack_browser_desc">共享登入態 WebView 點擊、輸入、表單送出、頁面 JS 執行與視口控制（唯讀瀏覽已在基線常駐）</string>
   <string name="setting_cap_pack_phone_title">手機日常與本地工具</string>

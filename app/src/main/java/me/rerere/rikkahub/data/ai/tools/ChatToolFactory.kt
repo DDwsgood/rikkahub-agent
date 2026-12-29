@@ -1,5 +1,6 @@
 package me.rerere.rikkahub.data.ai.tools
 
+import me.rerere.ai.core.Tool
 import me.rerere.ai.provider.BuiltInTools
 import me.rerere.ai.provider.Model
 import me.rerere.ai.provider.ProviderSetting
@@ -65,6 +66,16 @@ internal fun shouldUseExternalWebSearch(
         allowRemoteBuiltInToolsInManual = allowRemoteBuiltInToolsInManual,
     )
     return BuiltInTools.Search !in effective
+}
+
+internal fun toolsForSearchRequest(
+    base: List<Tool>,
+    fallback: Collection<Tool>,
+    builtIns: Set<BuiltInTools>,
+    authorized: ((String) -> Boolean)?,
+): List<Tool> {
+    if (fallback.isEmpty() || BuiltInTools.Search in builtIns) return base
+    return (base + fallback.filter { authorized?.invoke(it.name) != false }).distinctBy { it.name }
 }
 
 class InvalidMcpServerNamesException(val names: List<String>) :

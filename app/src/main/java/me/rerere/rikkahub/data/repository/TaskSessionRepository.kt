@@ -175,25 +175,19 @@ class TaskSessionRepository(
     suspend fun listAwaitingTasks(): List<TaskSession> =
         dao.listAwaitingTasks().map { it.toModel() }
 
-    suspend fun updateProgress(conversationId: Uuid, tripCount: Int, tokensIn: Long, tokensOut: Long) {
+    suspend fun updateProgress(conversationId: Uuid, tripCount: Int, tokensIn: Long, tokensOut: Long, runId: String?) {
         val id = conversationId.toString()
         val now = System.currentTimeMillis()
-        dao.updateProgress(id, tripCount, tokensIn, tokensOut, now)
+        dao.updateProgress(id, tripCount, tokensIn, tokensOut, now, runId)
+        if (runId == null) return
         // Mirror task progress into the linked agent_runs ledger heartbeat so boot recovery
         // uses a single liveness source across both ledgers. Prefer the serialised repository so
         // this cannot race setStatus/markTerminal read-modify-write updates.
         val runRepo = agentRunRepository
         if (runRepo != null) {
-            runCatching {
-                dao.getById(id)?.agentRunId?.let { runId -> runRepo.heartbeat(runId) }
-            }
+            runCatching { runRepo.heartbeat(runId) }
         } else {
-            val runDao = agentRunDao
-            if (runDao != null) {
-                runCatching {
-                    dao.getById(id)?.agentRunId?.let { runId -> runDao.touchHeartbeat(runId, now) }
-                }
-            }
+            runCatching { agentRunDao?.touchHeartbeat(runId, now) }
         }
     }
 

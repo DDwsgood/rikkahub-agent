@@ -1255,7 +1255,7 @@
       expected: '预期错误：too-many。',
       intentionalError: true, tags: ['Flow', 'Plot', 'too-many', 'checker'],
       expect: { checkOk: false, errorCodes: ['too-many'] },
-      source: '<Flow nodes={[' + Array.from({ length: 65 }, (_, i) => "'n" + i + "'").join(', ') + ']} /><Plot functions={[x => x, x => x * 2, x => x * 3, x => x * 4, x => x * 5]} />',
+      source: '<Flow nodes={[' + Array.from({ length: 65 }, (_, i) => "'n" + i + "'").join(', ') + ']} /><Plot functions={[x => x, x => x * 2, x => x * 3, x => x * 4, x => x * 5, x => x * 6, x => x * 7]} />',
     },
   ];
 

@@ -598,9 +598,11 @@ private fun MarkdownNode(
 
         MarkdownElementTypes.CODE_BLOCK -> {
             val code = node.getTextInNode(content)
+            val reveal = rememberStreamingReveal(RevealUnit.Line)
             Text(
                 text = code,
-                modifier = modifier,
+                modifier = modifier.then(reveal?.modifier ?: Modifier),
+                onTextLayout = reveal?.onLayout,
             )
         }
 
@@ -635,9 +637,11 @@ private fun MarkdownNode(
 
         MarkdownTokenTypes.TEXT -> {
             val text = node.getTextInNode(content)
+            val reveal = rememberStreamingReveal()
             Text(
                 text = text,
-                modifier = modifier,
+                modifier = modifier.then(reveal?.modifier ?: Modifier),
+                onTextLayout = reveal?.onLayout,
             )
         }
 
@@ -920,9 +924,11 @@ private fun ParagraphInlineText(
         }
         built to contents
     }
+    val reveal = rememberStreamingReveal()
     Text(
         text = annotatedString,
-        modifier = Modifier,
+        modifier = reveal?.modifier ?: Modifier,
+        onTextLayout = reveal?.onLayout ?: {},
         inlineContent = inlineContents,
         softWrap = true,
         overflow = TextOverflow.Visible,
@@ -958,9 +964,9 @@ private fun TableNode(node: ASTNode, content: String, modifier: Modifier = Modif
     // 创建表头composable列表
     val headers = List(columnCount) { columnIndex ->
         @Composable {
-            MarkdownBlock(
-                content = if (columnIndex < headerCells.size) headerCells[columnIndex] else "",
-            )
+            androidx.compose.runtime.CompositionLocalProvider(LocalRevealColumn provides columnIndex) {
+                MarkdownBlock(content = headerCells.getOrElse(columnIndex) { "" })
+            }
         }
     }
 
@@ -968,9 +974,9 @@ private fun TableNode(node: ASTNode, content: String, modifier: Modifier = Modif
     val rowComposables = rows.map { rowData ->
         List(columnCount) { columnIndex ->
             @Composable {
-                MarkdownBlock(
-                    content = if (columnIndex < rowData.size) rowData[columnIndex] else "",
-                )
+                androidx.compose.runtime.CompositionLocalProvider(LocalRevealColumn provides columnIndex) {
+                    MarkdownBlock(content = rowData.getOrElse(columnIndex) { "" })
+                }
             }
         }
     }

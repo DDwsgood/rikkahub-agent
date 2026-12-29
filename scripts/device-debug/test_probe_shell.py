@@ -287,6 +287,18 @@ class DenyPathTests(unittest.TestCase):
 
 
 class ReportHealthTests(unittest.TestCase):
+    def test_shared_worker_checks_data_paths_and_real_tmp(self) -> None:
+        report = _base_report()
+        report.update(shellMode="shared_worker", dataPaths={"/workspace": "empty", "/sdcard": "absent"})
+        for key in ("writableDirs", "deniedPaths", "denyBoundary", "overlayChecks", "escapePaths"):
+            report.pop(key, None)
+        self.assertEqual(probe_shell.evaluate_report(report)["failures"], [])
+        for path in probe_shell.SHARED_DATA_PATHS:
+            bad = dict(report, dataPaths={**report["dataPaths"], path: "unexpected"})
+            self.assertTrue(probe_shell.evaluate_report(bad)["failures"])
+        report["tmpArtifact"]["contentMatches"] = False
+        self.assertTrue(probe_shell.evaluate_report(report)["failures"])
+
     def test_base_report_is_healthy_even_with_manual_only_uv_missing(self) -> None:
         evaluation = probe_shell.evaluate_report(_base_report())
         self.assertEqual(evaluation["failures"], [])

@@ -22,8 +22,8 @@ android {
         applicationId = "excp.rikkahub.bot"
         minSdk = 26
         targetSdk = 37
-        versionCode = providers.gradleProperty("botVersionCode").orNull?.toInt() ?: 212
-        versionName = "2.7.0"
+        versionCode = providers.gradleProperty("botVersionCode").orNull?.toInt() ?: 213
+        versionName = "2.8.0"
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
 

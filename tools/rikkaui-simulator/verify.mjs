@@ -21,6 +21,7 @@ require('./rikkaui-expr.js');
 require('./rikkaui-parser.js');
 require('./rikkaui-checker.js');
 require('./rikkaui-surface.js');
+for (const part of ['core', 'layered', 'tree', 'sequence', 'plot']) require('./viz-' + part + '.js');
 require('./samples.js');
 
 const NS = globalThis.RikkaSim;
@@ -625,6 +626,124 @@ function runSelfTests() {
     assertEq(blocks[5].text, '说明', 'legacy artifact middle text');
     assertEq(blocks[6].id, 'art_2', 'legacy second artifact');
     assertEq(blocks[7].text, '结束', 'legacy artifact tail text');
+  });
+
+  test('bounded programmability: unified Slider fit/scale/snaps, pole safety, step budget, template bind/on, checker whitelist', () => {
+    // 1. Fresh step budget per top-level PureArrow call (no cumulative exhaustion across 25,000 calls)
+    const fnArrow = evalExpr('x => x + 1');
+    let lastOut = 0;
+    for (let i = 0; i < 25000; i++) lastOut = fnArrow.call([i]);
+    assertEq(lastOut, 25000, 'PureArrow survives 25k repeated calls without step budget exhaustion');
+
+    // 2. inRange builtin with all interval bounds
+    assertEq(evalExpr('inRange(20, [20, 80], "[)")'), true, 'inRange left closed');
+    assertEq(evalExpr('inRange(80, [20, 80], "[)")'), false, 'inRange right open');
+    assertEq(evalExpr('inRange(80, [20, 80], "(]")'), true, 'inRange right closed');
+    assertEq(evalExpr('inRange(20, [20, 80], "()")'), false, 'inRange open');
+
+    // 3. Unified Slider step="any" on 0..1
+    const cont01 = NumberRange.resolveRikkaSliderModel({ min: 0, max: 1, step: 'any', value: 0.425 });
+    assert(cont01.isContinuous, 'step="any" enables continuous mode');
+    assertEq(cont01.resolveWrite(0.425), 0.425, '0..1 continuous write keeps precision');
+
+    // 4. fit: open endpoints, single forbidden point, forbidden interval, and error tolerance
+    const openEnd = NumberRange.resolveRikkaSliderModel({ min: 0, max: 1, step: 'any', value: 0.5, fit: evalExpr('v => v > 0 && v < 1 ? v : null') });
+    const nearZero = openEnd.resolveWrite(0);
+    assert(nearZero != null && nearZero > 0 && nearZero < 0.05, 'open-endpoint fit keeps value inside (0,1)');
+    assert(openEnd.forbiddenPoints.length >= 2, 'open endpoints marked as forbidden points');
+
+    const skipBand = NumberRange.resolveRikkaSliderModel({ min: 0, max: 100, step: 'any', value: 20, fit: evalExpr('v => v > 40 && v < 60 ? null : v') });
+    assertEq(skipBand.resolveWrite(48), 40, 'forbidden interval snaps 48 to nearest legal edge 40');
+    assertEq(skipBand.resolveWrite(52), 60, 'forbidden interval snaps 52 to nearest legal edge 60');
+    assert(skipBand.forbiddenRanges.length === 1 && skipBand.forbiddenRanges[0][0] <= 0.41 && skipBand.forbiddenRanges[0][1] >= 0.59, 'forbidden range sampled accurately');
+
+    const skipThree = NumberRange.resolveRikkaSliderModel({ min: 0, max: 10, step: 1, value: 2, fit: evalExpr('v => v == 3 ? null : v') });
+    assert(skipThree.resolveWrite(3) === 2 || skipThree.resolveWrite(3) === 4, 'discrete fit skips forbidden point 3');
+    assert(skipThree.forbiddenPoints.some((p) => p.value === 3), 'discrete forbidden point recorded');
+
+    const warnings = [];
+    const brokenFit = NumberRange.resolveRikkaSliderModel({ min: 0, max: 10, step: 'any', value: 5, fit: evalExpr('v => "oops"') }, null, (w) => warnings.push(w));
+    assert(brokenFit.fitBroken && warnings.length > 0, 'broken fit reports warning');
+    assertEq(brokenFit.resolveWrite(3.5), 3.5, 'broken fit is ignored, not treated as forbidden');
+
+    // 5. Pole never snaps + strict filter-before-snap order
+    const poleSlider = NumberRange.resolveRikkaSliderModel({
+      min: -2, max: 4, step: 'any', value: 0,
+      snaps: evalExpr('x => (x * x + 1) / (x - 1)'),
+      fit: evalExpr('v => Math.abs(v - 1) < 1e-4 ? null : v'),
+    });
+    const poleSnap = poleSlider.snaps.find((s) => Math.abs(s.value - 1) < 0.01);
+    assert(poleSnap && poleSnap.kind === 'pole' && poleSnap.snap === false, 'rational pole marked non-snappable');
+    assertEq(poleSlider.resolveWrite(0.95, { snapRadiusFrac: 0.025 }), 0.95, '0.95 does not snap to forbidden pole x=1');
+    assertEq(poleSlider.resolveWrite(1.02, { snapRadiusFrac: 0.025 }), 1.02, '1.02 does not snap to forbidden pole x=1');
+    assertEq(poleSlider.resolveWrite(1.1, { snapRadiusFrac: 0.025 }), 1.1, '1.1 does not snap to forbidden pole x=1');
+
+    // 6. Custom monotonic scale bisection accuracy (< 1e-12) + non-monotonic warning fallback
+    const cubic = NumberRange.resolveRikkaSliderModel({ min: 0, max: 1000, scale: evalExpr('t => 1000 * t * t * t'), value: 125 });
+    assertEq(cubic.scaleMode, 'custom', 'monotonic scale accepted');
+    for (const t of [0.1, 0.25, 0.5, 0.73, 0.95]) {
+      const v = cubic.valAt(t);
+      const tBack = cubic.fracOf(v);
+      assert(Math.abs(tBack - t) < 1e-11, 'custom scale bisection inverse accurate at t=' + t);
+    }
+    const scaleWarns = [];
+    const badScale = NumberRange.resolveRikkaSliderModel({ min: -1, max: 1, scale: evalExpr('t => Math.sin(t * 6)'), value: 0 }, null, (w) => scaleWarns.push(w));
+    assertEq(badScale.scaleMode, 'linear', 'non-monotonic scale falls back to linear');
+    assert(scaleWarns.length > 0, 'non-monotonic scale warns');
+
+    // 7. Stepper fit skips forbidden value in step direction
+    const stp = NumberRange.resolveRikkaStepperModel({ min: 1, max: 10, step: 1, value: 2, fit: evalExpr('v => v == 3 ? null : v') });
+    assertEq(stp.resolveWrite(3, 1), 4, 'Stepper fit skips forbidden 3 upward to 4');
+    const stpDown = NumberRange.resolveRikkaStepperModel({ min: 1, max: 10, step: 1, value: 4, fit: evalExpr('v => v == 3 ? null : v') });
+    assertEq(stpDown.resolveWrite(3, -1), 2, 'Stepper fit skips forbidden 3 downward to 2');
+
+    // 8. <define> template bind: and on: forwarding
+    const tplSrc = '<state x={5} hits={0} last={0} />' +
+      '<define name="Dial" props="value, onChange"><Slider min={0} max={10} step={1} bind:value={value} on:change={onChange} /></define>' +
+      '<card><Dial bind:value={x} on:change={v => { hits = hits + 1; last = v }} /></card>';
+    const tplDoc = Parser.parse(tplSrc, false);
+    const tplSurf = new SurfaceMod.RikkaUiSurface();
+    tplSurf.update(tplDoc);
+    const expanded = new SurfaceMod.RikkaUiExpansion(tplSurf).expand(tplDoc.children);
+    let sliderNode = null;
+    let sliderScope = null;
+    (function findSlider(nodes, sc) {
+      for (const n of nodes || []) {
+        if (n.t === 'Scoped') findSlider(n.children, n.scope);
+        else if (n.t === 'Element') {
+          if (n.name === 'Slider') { sliderNode = n; sliderScope = sc; }
+          else findSlider(n.children, sc);
+        }
+      }
+    })(expanded, tplSurf.rootScope);
+    assert(sliderNode != null && sliderScope != null, 'template expanded inner Slider');
+    const bindAttr = sliderNode.attrs.find((a) => a.name === 'bind:value');
+    const onAttr = sliderNode.attrs.find((a) => a.name === 'on:change');
+    tplSurf.writeBinding(bindAttr.value.expr, 8, sliderScope);
+    tplSurf.runHandler(onAttr.value.expr, sliderScope, 8);
+    assertEq(tplSurf.get('x'), 8, '<define> bind:value writes back to caller state');
+    assertEq(tplSurf.get('hits'), 1, '<define> on:change invokes caller handler');
+    assertEq(tplSurf.get('last'), 8, '<define> on:change forwards event value');
+
+    // 9. Checker whitelist, step="any", impure function checks, and SVG on:drag
+    const badAttrs = Checker.check('<state x={5} /><card on:drag={x = 1}><Slider min={0} max={10} snapp={3} forbid={1} bind:value={x} /></card>');
+    assert(badAttrs.ok, 'unknown-prop is warning only, does not block rendering');
+    assert(badAttrs.issues.filter((i) => i.code === 'unknown-prop').length >= 3, 'checker warns on snapp, forbid, and card on:drag');
+    const goodNew = Checker.check(
+      '<state x={0.5} r={[20,80]} b="[)" px={50} py={50} />' +
+      '<card>' +
+      '<Slider min={0} max={1} step="any" fit={v => v > 0 && v < 1 ? v : null} bind:value={x} />' +
+      '<Slider min={0} max={100} scale={t => 100 * t * t} bounds={b} bind:value={r} bind:bounds={b} />' +
+      '<DataTable data={[{n:"A",v:10}]} columns={[{key:"n",label:"名"},{key:"v",label:"额",format:v => currency(v,"¥"),color:v => v > 0 ? "success" : "danger"}]} />' +
+      '<Chart type="bar" data={[{k:"A",v:10}]} x="k" y="v" format={v => v + "元"} color={v => v > 5 ? "success" : "danger"} />' +
+      '<svg viewBox="0 0 100 100" on:drag={p => { px = p.x; py = p.y }}><circle cx={px} cy={py} r="6" fill="accent" /></svg>' +
+      '</card>'
+    );
+    assertEq(goodNew.issues, [], 'all new bounded-programmability syntax passes checker cleanly with 0 warnings');
+    const impureFit = Checker.check('<state x={5} /><card><Slider min={0} max={10} fit={v => x = v} bind:value={x} /></card>');
+    assert(!impureFit.ok && impureFit.issues.some((i) => i.code === 'bad-expression'), 'impure fit rejected by checker');
+    const unitRangeWarn = Checker.check('<state x={0.5} /><card><Slider min={0} max={1} bind:value={x} /></card>');
+    assert(unitRangeWarn.issues.some((i) => i.code === 'invalid-step' && i.severity === 'warning'), '0..1 slider without step warns');
   });
 
   return tests;

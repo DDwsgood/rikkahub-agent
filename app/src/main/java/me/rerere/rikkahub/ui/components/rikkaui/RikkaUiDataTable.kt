@@ -22,7 +22,12 @@ internal object RikkaUiDataTablePolicy {
     const val MAX_COLUMNS = 20
     const val PAGE_SIZE = 100
 
-    data class Column(val key: String, val label: String)
+    data class Column(
+        val key: String,
+        val label: String,
+        val format: RikkaUiExpr.PureArrow? = null,
+        val color: Any? = null,
+    )
 
     data class Window(
         val rows: List<Map<*, *>>,
@@ -50,7 +55,9 @@ internal object RikkaUiDataTablePolicy {
                 is String -> Column(c, c)
                 is Map<*, *> -> {
                     val key = c["key"]?.toString() ?: return@mapNotNull null
-                    Column(key, c["label"]?.toString() ?: key)
+                    val fmt = c["format"] as? RikkaUiExpr.PureArrow
+                    val col = c["color"]?.takeIf { it is RikkaUiExpr.PureArrow || it is String }
+                    Column(key, c["label"]?.toString() ?: key, format = fmt, color = col)
                 }
                 else -> null
             }
@@ -71,8 +78,63 @@ internal object RikkaUiDataTablePolicy {
     fun exportColumns(columns: List<Column>): List<Pair<String, String>> =
         columns.map { it.key to it.label }
 
+    /**
+     * Auto-detects numeric columns where at least one non-null value exists and every non-null
+     * value is a finite [Number], so headers and cells can be right-aligned with tabular numerals.
+     */
+    fun detectNumericColumns(
+        rows: List<Map<*, *>>,
+        columns: List<Column>,
+    ): Set<String> {
+        if (rows.isEmpty()) return emptySet()
+        val numeric = linkedSetOf<String>()
+        for (col in columns) {
+            var nonNullCount = 0
+            var allFiniteNumbers = true
+            for (row in rows) {
+                val v = row[col.key] ?: continue
+                nonNullCount++
+                if (v !is Number || !v.toDouble().isFinite()) {
+                    allFiniteNumbers = false
+                    break
+                }
+            }
+            if (nonNullCount > 0 && allFiniteNumbers) {
+                numeric.add(col.key)
+            }
+        }
+        return numeric
+    }
+
+    fun formattedCellText(row: Map<*, *>, column: Column): String? {
+        val fmt = column.format ?: return null
+        return try {
+            val res = RikkaUiExpr.withFreshStepBudget { fmt.call(listOf(row[column.key], row)) }
+            RikkaUiExpr.displayValue(res)
+        } catch (_: Throwable) {
+            null
+        }
+    }
+
     fun cellText(row: Map<*, *>, key: String): String =
         RikkaUiExpr.displayValue(row[key]) ?: row[key]?.toString().orEmpty()
+
+    fun cellText(row: Map<*, *>, column: Column): String =
+        formattedCellText(row, column) ?: cellText(row, column.key)
+
+    fun cellColorToken(row: Map<*, *>, column: Column): String? {
+        val c = column.color ?: return null
+        if (c is String) return c.takeIf { it.isNotBlank() }
+        if (c is RikkaUiExpr.PureArrow) {
+            return try {
+                val res = RikkaUiExpr.withFreshStepBudget { c.call(listOf(row[column.key], row)) }
+                res?.toString()?.takeIf { it.isNotBlank() }
+            } catch (_: Throwable) {
+                null
+            }
+        }
+        return null
+    }
 
     fun rowLimit(totalRows: Int): Int = totalRows.coerceIn(0, MAX_ROWS)
 

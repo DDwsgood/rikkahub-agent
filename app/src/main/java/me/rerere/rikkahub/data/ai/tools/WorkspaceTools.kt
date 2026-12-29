@@ -28,7 +28,6 @@ import me.rerere.rikkahub.data.preferences.TermuxRuntime
 import me.rerere.rikkahub.data.repository.WorkspaceRepository
 import me.rerere.rikkahub.utils.generateUnifiedDiff
 import me.rerere.workspace.WorkspaceFileEntry
-import me.rerere.workspace.WorkspaceManager
 import me.rerere.workspace.WorkspaceTreeResult
 import org.koin.java.KoinJavaComponent.getKoin
 
@@ -50,31 +49,70 @@ val WorkspaceToolDefaultApprovals: Map<String, Boolean> = mapOf(
     "workspace_create_folder" to false,
     "workspace_read_folder" to false,
     "workspace_shell" to true,
-    SCRATCH_SHELL to true,
 )
 
 fun resolveWorkspaceToolApproval(name: String, overrides: Map<String, Boolean> = emptyMap()): Boolean =
     overrides[name] ?: WorkspaceToolDefaultApprovals[name] ?: false
 
-suspend fun createWorkspaceTools(
+/** Resolve the live grant once per invocation, including cached tools and batch edits. */
+internal suspend fun createWorkspaceTools(
     workspaceId: String?,
     workspaceRepository: WorkspaceRepository,
     cwd: String? = null,
+    hasWorkspaceAccess: (() -> Boolean)? = null,
 ): List<Tool> {
     if (workspaceId.isNullOrBlank()) return emptyList()
-    val overrides = workspaceRepository.getById(workspaceId)?.toolApprovalOverrides() ?: emptyMap()
+    val overrides = workspaceRepository.getById(workspaceId)?.toolApprovalOverrides().orEmpty()
+    val tools = workspaceTools(WorkspaceAccess(workspaceId, workspaceRepository, false, cwd), overrides)
+    if (hasWorkspaceAccess == null) return tools
+    val shared = workspaceTools(WorkspaceAccess(workspaceId, workspaceRepository, true, null), overrides)
+        .associateBy { it.name }
+    return tools.map { tool ->
+        tool.copy(execute = { input ->
+            val current = if (hasWorkspaceAccess()) tool else shared.getValue(tool.name)
+            current.execute(input)
+        })
+    }
+}
+
+internal const val SCRATCH_SHELL_DESCRIPTION =
+    "Without the workspace pack, /workspace and /sdcard are not mounted. Use the shared /tmp for cwd and files. " +
+        "The full toolchain (bash, python3, pip3, node, npm, git, rg, fd, jq, curl, ssh, zip, uv) and installed packages " +
+        "are shared. Do not change persistent configuration or global packages, access unrelated data, or bypass " +
+        "missing mounts. Install temporary dependencies under /tmp and preserve other tasks' files."
+
+private class WorkspaceAccess(
+    val id: String,
+    val repo: WorkspaceRepository,
+    val sharedWorker: Boolean,
+    val cwd: String?,
+) {
+    // Native file tools resolve host paths directly, independently of PRoot's bind table.
+    fun checkedPath(raw: String): String {
+        val path = WorkspacePublicExport.normalizeRootfsPath(raw)
+        if (sharedWorker) {
+            val volume = path.removePrefix("/").substringBefore('/')
+            require(volume != "workspace" && volume != "sdcard") { "/$volume is not mounted. Use /tmp or request workspace." }
+        }
+        return path
+    }
+
+    suspend fun mkdir(path: String) = repo.createFolderInRootfs(id, checkedPath(path))
+    suspend fun tree(path: String) = repo.readFolderTree(id, checkedPath(path))
+    suspend fun export(path: String, filename: String?) =
+        repo.exportWorkspacePathToDownloads(id, checkedPath(path), filename, sharedWorker)
+}
+
+private fun workspaceTools(access: WorkspaceAccess, overrides: Map<String, Boolean>): List<Tool> {
     fun needsApproval(name: String) = resolveWorkspaceToolApproval(name, overrides)
-
-    val shellCwd = cwd?.let { normalizeWorkspaceCwd(it) }
-
     return listOf(
-        createReadFileTool(workspaceId, ::needsApproval, workspaceRepository),
-        createWriteFileTool(workspaceId, ::needsApproval, workspaceRepository),
-        createEditFileTool(workspaceId, ::needsApproval, workspaceRepository),
-        createExportToDownloadsTool(workspaceId, ::needsApproval, workspaceRepository),
-        createCreateFolderTool(workspaceId, ::needsApproval, workspaceRepository),
-        createReadFolderTool(workspaceId, ::needsApproval, workspaceRepository),
-        createShellTool(workspaceId, ::needsApproval, workspaceRepository, shellCwd),
+        createReadFileTool(access, ::needsApproval),
+        createWriteFileTool(access, ::needsApproval),
+        createEditFileTool(access, ::needsApproval),
+        createExportToDownloadsTool(access, ::needsApproval),
+        createCreateFolderTool(access, ::needsApproval),
+        createReadFolderTool(access, ::needsApproval),
+        createShellTool(access, ::needsApproval),
     )
 }
 
@@ -86,14 +124,12 @@ private fun String.isImagePath(): Boolean =
     substringAfterLast('.', "").lowercase() in IMAGE_EXTENSIONS
 
 private fun createReadFileTool(
-    workspaceId: String,
+    access: WorkspaceAccess,
     needsApproval: (String) -> Boolean,
-    workspaceRepository: WorkspaceRepository,
 ) = Tool(
     name = "workspace_read_file",
     description = """
-        Read one or more files in the bound workspace Rootfs (absolute path; /workspace is the
-        files area). Pass `path` for a single file, or `paths` (array, up to $MAX_WORKSPACE_BATCH_ITEMS)
+        Read one or more files by absolute Linux path. Use /tmp for temporary files. Pass `path` for a single file, or `paths` (array, up to $MAX_WORKSPACE_BATCH_ITEMS)
         to read multiple files in a single call. Supports UTF-8 text and common image formats.
     """.trimIndent().replace("\n", " "),
     parameters = {
@@ -140,7 +176,7 @@ private fun createReadFileTool(
                             try {
                                 path = WorkspacePublicExport.normalizeRootfsPath(rawPath)
                                 if (path.isImagePath()) {
-                                    val parts = workspaceRepository.readImageInRootfs(workspaceId, path)
+                                    val parts = access.readImageInRootfs(path)
                                     val imgs = parts.filterIsInstance<UIMessagePart.Image>()
                                     ReadOutcome(
                                         entry = buildJsonObject {
@@ -151,7 +187,7 @@ private fun createReadFileTool(
                                         images = imgs,
                                     )
                                 } else {
-                                    val text = workspaceRepository.readTextInRootfs(workspaceId, path)
+                                    val text = access.readTextInRootfs(path)
                                     ReadOutcome(
                                         entry = buildJsonObject {
                                             put("path", path)
@@ -188,9 +224,9 @@ private fun createReadFileTool(
         } else {
             val path = obj.absolutePath("path")
             if (path.isImagePath()) {
-                workspaceRepository.readImageInRootfs(workspaceId, path)
+                access.readImageInRootfs(path)
             } else {
-                val text = workspaceRepository.readTextInRootfs(workspaceId, path)
+                val text = access.readTextInRootfs(path)
                 listOf(
                     UIMessagePart.Text(
                         buildJsonObject {
@@ -205,14 +241,13 @@ private fun createReadFileTool(
 )
 
 private fun createWriteFileTool(
-    workspaceId: String,
+    access: WorkspaceAccess,
     needsApproval: (String) -> Boolean,
-    workspaceRepository: WorkspaceRepository,
 ) = Tool(
     name = "workspace_write_file",
     description = """
         Write one or more UTF-8 text files in the bound workspace Rootfs (absolute path;
-        /workspace is the files area). Pass `path` + `text` for a single file, or `files`
+        use /tmp without the workspace pack). Pass `path` + `text` for a single file, or `files`
         (array of {path, text, overwrite?}, up to $MAX_WORKSPACE_BATCH_ITEMS) to write multiple
         files in one call. Keep only projects meant to persist in /workspace, in their own
         subdirectory, never loose in its root; everything else goes in /tmp (cleared on app restart
@@ -284,7 +319,7 @@ private fun createWriteFileTool(
                         path = normalized
                         val text = obj.string("text") ?: error("files[$idx].text is required")
                         val overwrite = obj["overwrite"]?.jsonPrimitive?.contentOrNull?.toBooleanStrictOrNull() ?: true
-                        val entry = workspaceRepository.writeTextInRootfs(workspaceId, normalized, text, overwrite)
+                        val entry = access.writeTextInRootfs(normalized, text, overwrite)
                         add(entry.toJson())
                     } catch (e: CancellationException) {
                         throw e
@@ -302,21 +337,20 @@ private fun createWriteFileTool(
             val path = params.absolutePath("path")
             val text = params.string("text") ?: error("text is required")
             val overwrite = params["overwrite"]?.jsonPrimitive?.contentOrNull?.toBooleanStrictOrNull() ?: true
-            val entry = workspaceRepository.writeTextInRootfs(workspaceId, path, text, overwrite)
+            val entry = access.writeTextInRootfs(path, text, overwrite)
             listOf(UIMessagePart.Text(entry.toJson().toString()))
         }
     },
 )
 
 private fun createEditFileTool(
-    workspaceId: String,
+    access: WorkspaceAccess,
     needsApproval: (String) -> Boolean,
-    workspaceRepository: WorkspaceRepository,
 ) = Tool(
     name = "workspace_edit_file",
     description = """
         Replace old_text with new_text in one or more UTF-8 files in the bound workspace Rootfs
-        (absolute path; /workspace is the files area). Pass `path` + `old_text` + `new_text` for a
+        (absolute path; use /tmp without the workspace pack). Pass `path` + `old_text` + `new_text` for a
         single edit, or `edits` (array of {path, old_text, new_text, replace_all?}, up to
         $MAX_WORKSPACE_BATCH_ITEMS) to apply multiple edits across one or more files in one call.
         old_text must occur exactly once unless replace_all=true. Falls back to whitespace-tolerant matching.
@@ -399,13 +433,13 @@ private fun createEditFileTool(
                         val newText = obj.string("new_text") ?: error("edits[$idx].new_text is required")
                         val replaceAll = obj["replace_all"]?.jsonPrimitive?.contentOrNull?.toBooleanStrictOrNull() ?: false
                         require(oldText.isNotEmpty()) { "old_text must not be empty" }
-                        val original = workspaceRepository.readTextInRootfs(workspaceId, normalizedPath)
+                        val original = access.readTextInRootfs(normalizedPath)
                         val result = try {
                             replaceText(original, oldText, newText, replaceAll)
                         } catch (e: IllegalArgumentException) {
                             error("${e.message} (path: $normalizedPath)")
                         }
-                        val entry = workspaceRepository.writeTextInRootfs(workspaceId, normalizedPath, result.updated, overwrite = true)
+                        val entry = access.writeTextInRootfs(normalizedPath, result.updated, overwrite = true)
                         val diff = generateUnifiedDiff(original, result.updated, entry.path)
                         if (diff != null) {
                             diffItems.add(buildJsonObject {
@@ -452,14 +486,14 @@ private fun createEditFileTool(
             val replaceAll = params["replace_all"]?.jsonPrimitive?.contentOrNull?.toBooleanStrictOrNull() ?: false
             require(oldText.isNotEmpty()) { "old_text must not be empty" }
 
-            val original = workspaceRepository.readTextInRootfs(workspaceId, path)
+            val original = access.readTextInRootfs(path)
             // 逐级尝试 exact -> line_trimmed -> block_anchor 替换器, 见 TextReplacers.kt
             val result = try {
                 replaceText(original, oldText, newText, replaceAll)
             } catch (e: IllegalArgumentException) {
                 error("${e.message} (path: $path)")
             }
-            val entry = workspaceRepository.writeTextInRootfs(workspaceId, path, result.updated, overwrite = true)
+            val entry = access.writeTextInRootfs(path, result.updated, overwrite = true)
             val diff = generateUnifiedDiff(original, result.updated, entry.path)
             listOf(
                 UIMessagePart.Text(
@@ -479,14 +513,13 @@ private fun createEditFileTool(
 )
 
 private fun createCreateFolderTool(
-    workspaceId: String,
+    access: WorkspaceAccess,
     needsApproval: (String) -> Boolean,
-    workspaceRepository: WorkspaceRepository,
 ) = Tool(
     name = "workspace_create_folder",
     description = """
         Create a directory (and any missing parent directories) using the assistant's bound workspace Rootfs.
-        Paths must be absolute inside Rootfs. Use /workspace for the workspace files area.
+        Paths must be absolute inside Rootfs. Use /tmp for temporary files and /workspace only with persistent workspace access.
         Does nothing (succeeds) if the directory already exists.
     """.trimIndent().replace("\n", " "),
     parameters = {
@@ -506,20 +539,19 @@ private fun createCreateFolderTool(
     },
     execute = {
         val path = it.jsonObject.absolutePath("path")
-        val entry = workspaceRepository.createFolderInRootfs(workspaceId, path)
+        val entry = access.mkdir(path)
         listOf(UIMessagePart.Text(entry.toJson().toString()))
     },
 )
 
 private fun createReadFolderTool(
-    workspaceId: String,
+    access: WorkspaceAccess,
     needsApproval: (String) -> Boolean,
-    workspaceRepository: WorkspaceRepository,
 ) = Tool(
     name = "workspace_read_folder",
     description = """
         Recursively list a directory using the assistant's bound workspace Rootfs, as an indented tree.
-        Paths must be absolute inside Rootfs. Use /workspace for the workspace files area.
+        Paths must be absolute inside Rootfs. Use /tmp for temporary files and /workspace only with persistent workspace access.
         The listing is capped in entry count and depth; a truncation notice is included when a cap is hit.
     """.trimIndent().replace("\n", " "),
     parameters = {
@@ -539,32 +571,21 @@ private fun createReadFolderTool(
     },
     execute = {
         val path = it.jsonObject.absolutePath("path")
-        val result = workspaceRepository.readFolderTree(workspaceId, path)
+        val result = access.tree(path)
         listOf(UIMessagePart.Text(formatWorkspaceTree(path, result)))
     },
 )
 
 private fun createShellTool(
-    workspaceId: String,
+    access: WorkspaceAccess,
     needsApproval: (String) -> Boolean,
-    workspaceRepository: WorkspaceRepository,
-    defaultCwd: String? = null,
 ) = Tool(
     name = "workspace_shell",
     description = buildString {
-        append("Run a shell command in the assistant's bound workspace Rootfs. The workspace files area is mounted at /workspace. ")
-        append("Keep only projects meant to persist in /workspace, in their own subdirectory, never loose in its root; ")
-        append("everything else goes in /tmp (cleared on app restart and by clean_tmp). ")
-        append("Use cwd for a path relative to the workspace files root. ")
-        append("Set background=true to run a long-lived process persistently in the background (for dev servers or watchers; do NOT append '&'). ")
-        append("Shared device storage may be mounted at /sdcard depending on the workspace's sdcard mode: ")
-        append("when mounted, treat files under /sdcard as the USER'S PERSONAL data (photos, documents) — ")
-        append("never bulk-delete or overwrite public directories such as /sdcard/DCIM, /sdcard/Pictures or /sdcard/Download; ")
-        append("in read-only mode all writes, deletes and redirects into /sdcard are refused. ")
-        if (!defaultCwd.isNullOrBlank()) {
-            append("Defaults to '$defaultCwd'. ")
-        }
-        append("Requires Rootfs to be installed and ready.")
+        append("Run a Linux command. Use background=true for servers or watchers across calls; do not append &. ")
+        append("With persistent workspace access, cwd is relative to /workspace. Keep projects in subdirectories; ")
+        append("use /tmp for transient files. Respect /sdcard permissions and never bulk-delete user data. ")
+        append(SCRATCH_SHELL_DESCRIPTION)
     },
     parameters = {
         InputSchema.Obj(
@@ -585,11 +606,7 @@ private fun createShellTool(
                     put("type", "string")
                     put(
                         "description",
-                        if (!defaultCwd.isNullOrBlank()) {
-                            "Working directory relative to the workspace files root. Defaults to '$defaultCwd'."
-                        } else {
-                            "Working directory relative to the workspace files root. Defaults to root."
-                        }
+                        "Working directory relative to /workspace with persistent access, otherwise /tmp."
                     )
                 })
                 put("timeout", buildJsonObject {
@@ -614,24 +631,21 @@ private fun createShellTool(
     execute = {
         val params = it.jsonObject
         val command = params.string("command") ?: error("command is required")
-        // sdcard 挂载守卫: 只拦指向 /sdcard 挂载区的写/删形状 (READ_ONLY 全拦,
-        // READ_WRITE 拦公共目录级毁灭)。模式在调用时新鲜读取, 与挂载决策一致。
-        // 注意: 即使工具被 "Always Allow", 这里也会拒绝 (proot 绑定内核层可写,
-        // 这层是 READ_ONLY 语义的唯一强制点)。
-        val sdcardMode = workspaceRepository.sdcardMode(workspaceId)
-        WorkspaceSdcardGuard.check(command, sdcardMode)?.let { error(it) }
+        if (!access.sharedWorker) {
+            WorkspaceSdcardGuard.check(command, access.repo.sdcardMode(access.id))?.let { error(it) }
+        }
         WorkspacePathGuard.checkShellCommand(command)?.let { error(it) }
-        val cwd = normalizeWorkspaceCwd(params.string("cwd") ?: defaultCwd.orEmpty())
+        val cwd = normalizeWorkspaceCwd(params.string("cwd") ?: access.cwd.orEmpty(), temporary = access.sharedWorker)
         val runInBackground = params["background"]?.jsonPrimitive?.contentOrNull?.toBooleanStrictOrNull() ?: false
         if (runInBackground) {
-            val status = workspaceRepository.startBackground(workspaceId, command, cwd)
+            val id = access.repo.startBackground(access.id, command, cwd, sharedWorker = access.sharedWorker).id
             listOf(
                 UIMessagePart.Text(
                     buildJsonObject {
-                        put("id", status.id)
+                        put("id", id)
                         put("status", "running")
                         put("background", true)
-                        put("command", status.command)
+                        put("command", command)
                     }.toString()
                 )
             )
@@ -649,7 +663,7 @@ private fun createShellTool(
                     me.rerere.rikkahub.data.preferences.TermuxDefaults.clampCommandTimeoutMs(clampedSeconds * 1_000L)
                 }
                 ?: configuredDefaultMs
-            val result = workspaceRepository.executeCommand(workspaceId, command, cwd, timeoutMillis)
+            val result = access.repo.executeCommand(access.id, command, cwd, timeoutMillis, sharedWorker = access.sharedWorker)
             listOf(
                 UIMessagePart.Text(
                     buildJsonObject {
@@ -668,32 +682,30 @@ private fun createShellTool(
 private fun kotlinx.serialization.json.JsonObject.string(name: String): String? =
     this[name]?.jsonPrimitive?.contentOrNull
 
-private suspend fun WorkspaceRepository.readTextInRootfs(
-    workspaceId: String,
+private suspend fun WorkspaceAccess.readTextInRootfs(
     path: String,
-): String = String(readRootfsBuffer(workspaceId, path), Charsets.UTF_8)
+): String = String(readRootfsBuffer(path), Charsets.UTF_8)
 
 /**
  * 按 Rootfs 内绝对路径读入内存。路径映射交给 WorkspaceManager, 由它统一处理
  * /workspace、bind mount 与 Rootfs 内部路径。读取过程在流中强制 [MAX_READ_FILE_BYTES]
  * 上限 (不依赖导出前 stat 检查, 避免文件在 stat 后增长导致无界内存占用)。
  */
-private suspend fun WorkspaceRepository.readRootfsBuffer(
-    workspaceId: String,
+private suspend fun WorkspaceAccess.readRootfsBuffer(
     path: String,
 ): ByteArray {
-    val size = rootfsFileSize(workspaceId, path)
+    val normalized = checkedPath(path)
+    val size = repo.rootfsFileSize(id, normalized)
     require(size <= MAX_READ_FILE_BYTES) {
         "File is too large to read: $path (${size / 1024 / 1024}MB, max ${MAX_READ_FILE_BYTES / 1024 / 1024}MB). Use shell commands like head, tail, or grep to read parts of it."
     }
-    return readRootfsBytes(workspaceId, path, MAX_READ_FILE_BYTES)
+    return repo.readRootfsBytes(id, normalized, MAX_READ_FILE_BYTES)
 }
 
-private suspend fun WorkspaceRepository.readImageInRootfs(
-    workspaceId: String,
+private suspend fun WorkspaceAccess.readImageInRootfs(
     path: String,
 ): List<UIMessagePart> {
-    val bytes = readRootfsBuffer(workspaceId, path)
+    val bytes = readRootfsBuffer(path)
 
     val filesManager = getKoin().get<FilesManager>()
     val uris = filesManager.createChatFilesByByteArrays(listOf(bytes))
@@ -708,30 +720,23 @@ private suspend fun WorkspaceRepository.readImageInRootfs(
     )
 }
 
-private suspend fun WorkspaceRepository.writeTextInRootfs(
-    workspaceId: String,
+private suspend fun WorkspaceAccess.writeTextInRootfs(
     path: String,
     text: String,
     overwrite: Boolean,
 ): WorkspaceFileEntry {
     // Write directly through the pinned host volume root using FD-relative O_NOFOLLOW so
     // symlinks inside /workspace or /tmp cannot escape approval boundaries or /sdcard RO mode.
-    return writeRootfsText(
-        id = workspaceId,
-        path = path,
-        text = text,
-        overwrite = overwrite,
-    )
+    return repo.writeRootfsText(id, checkedPath(path), text, overwrite)
 }
 
 private fun createExportToDownloadsTool(
-    workspaceId: String,
+    access: WorkspaceAccess,
     needsApproval: (String) -> Boolean,
-    workspaceRepository: WorkspaceRepository,
 ) = Tool(
     name = "workspace_export_to_downloads",
     description = """
-        Export a file from /workspace/ into the phone's public Downloads folder
+        Export a file from /workspace/ (or /tmp/ without the workspace pack) into the phone's public Downloads folder
         (Download/RikkaHub/<workspace>/) so the user can immediately view, share, or open
         it in any Android file manager, Gallery, WeChat, or WPS without root or Termux.
     """.trimIndent().replace("\n", " "),
@@ -775,11 +780,7 @@ private fun createExportToDownloadsTool(
                     var path = rawPath
                     try {
                         path = WorkspacePublicExport.normalizeRootfsPath(rawPath)
-                        val exported = workspaceRepository.exportWorkspacePathToDownloads(
-                            id = workspaceId,
-                            rootfsPath = path,
-                            customFileName = null,
-                        )
+                        val exported = access.export(path, null)
                         add(buildJsonObject {
                             put("success", true)
                             put("source_path", path)
@@ -802,11 +803,7 @@ private fun createExportToDownloadsTool(
         } else {
             val path = obj.absolutePath("path")
             val filename = obj.string("filename")?.takeIf { name -> name.isNotBlank() }
-            val exported = workspaceRepository.exportWorkspacePathToDownloads(
-                id = workspaceId,
-                rootfsPath = path,
-                customFileName = filename,
-            )
+            val exported = access.export(path, filename)
             listOf(
                 UIMessagePart.Text(
                     buildJsonObject {
@@ -928,19 +925,18 @@ internal fun resolveWorkspaceToolTargetPaths(
 }.getOrNull()
 
 /**
- * Normalizes a shell `cwd` (relative to the workspace files root, or an absolute
- * `/workspace/...` path) to a workspace-relative path. `/workspace2/foo` is rejected rather
- * than mis-trimmed to `2/foo`; any traversal out of `/workspace` is rejected.
+ * Resolve relative or absolute cwd under /workspace with a grant, or the shared /tmp without it.
  */
-internal fun normalizeWorkspaceCwd(raw: String): String {
+internal fun normalizeWorkspaceCwd(raw: String, temporary: Boolean = false): String {
     val trimmed = raw.trim()
     if (trimmed.isEmpty()) return ""
-    val absolute = if (trimmed.startsWith("/")) trimmed else "/workspace/$trimmed"
+    val root = if (temporary) "/tmp" else "/workspace"
+    val absolute = if (trimmed.startsWith("/")) trimmed else "$root/$trimmed"
     val normalized = WorkspacePublicExport.normalizeRootfsPath(absolute)
     return when {
-        normalized == "/workspace" -> ""
-        normalized.startsWith("/workspace/") -> normalized.removePrefix("/workspace/")
-        else -> throw IllegalArgumentException("Working directory must stay inside /workspace: $raw")
+        normalized == root -> ""
+        normalized.startsWith("$root/") -> normalized.removePrefix("$root/")
+        else -> throw IllegalArgumentException("Working directory must stay inside $root: $raw")
     }
 }
 
@@ -967,9 +963,9 @@ private fun JsonObjectBuilder.putPathProperty(required: Boolean) {
         put(
             "description",
             if (required) {
-                "Absolute path inside Rootfs. Use /workspace for the workspace files area."
+                "Absolute path inside Rootfs. Use /tmp for temporary files and /workspace only with persistent workspace access."
             } else {
-                "Optional absolute path inside Rootfs. Use /workspace for the workspace files area."
+                "Optional absolute path inside Rootfs. Use /tmp for temporary files and /workspace only with persistent workspace access."
             }
         )
     })

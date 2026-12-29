@@ -2248,7 +2248,6 @@
   <string name="tool_display_skill_get_content">Read Skill Content</string>
   <string name="tool_display_skill_install_from_url">Install Skill from URL</string>
   <string name="tool_display_skill_install_from_text">Install Skill from Text</string>
-  <string name="tool_display_run_js">Run JS Skill</string>
   <string name="tool_display_eval_javascript">Run JavaScript</string>
   <string name="tool_display_clipboard_tool">Clipboard</string>
   <string name="tool_display_text_to_speech">Text to Speech</string>
@@ -2889,7 +2888,7 @@
   <string name="setting_bot_profile_models_compaction_desc">Manage Main / Fast / Deep model tiers and auto-compaction thresholds</string>
   <string name="setting_cap_pack_workspace_title">Workspace Sandbox</string>
   <string name="setting_cap_pack_workspace_desc">Persistent PRoot Linux workspace (/workspace), file I/O, and the full Python / Node / Shell toolchain (bash, git, rg, fd, jq, curl, ssh, zip, uv, …)</string>
-  <string name="setting_cap_pack_workspace_scratch_hint">Turning this off disables both the persistent workspace and the temporary shell for all tasks. When enabled, a task without workspace access may use a temporary shell if the bound workspace is ready. It cannot access /workspace or /sdcard. System tool directories such as /usr and /bin are shared and writable.</string>
+  <string name="setting_cap_pack_workspace_scratch_hint">With Linux ready, all tasks share the same shell, installed packages and /tmp. Without this permission, /workspace and /sdcard are not mounted. Other enabled mounts remain available. Tasks are instructed to leave system settings unchanged. Restarting the app or running clean_tmp clears /tmp.</string>
   <string name="setting_cap_pack_browser_title">Deep Browser Interaction</string>
   <string name="setting_cap_pack_browser_desc">Shared-login WebView clicks, typing, form submission, JS execution, and viewport control (read-only browsing is always on)</string>
   <string name="setting_cap_pack_phone_title">Daily Phone &amp; Local Tools</string>

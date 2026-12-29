@@ -653,7 +653,7 @@ class Wave1RuntimeFixTest {
             taskArtifactRepo = artifactRepo,
             toolReadinessProvider = { _, _ ->
                 TaskToolReadiness(
-                    availableTools = listOf("search_web", "workspace_scratch_shell"),
+                    availableTools = listOf("search_web", "workspace_shell"),
                     workspaceReady = false,
                     mcpToolCount = 0,
                     scratchShellAvailable = true,
@@ -665,7 +665,7 @@ class Wave1RuntimeFixTest {
         }).single() as UIMessagePart.Text).text
         assertTrue(scratchOut.contains("\"workspace_ready\":false"))
         assertTrue(scratchOut.contains("\"scratch_shell_available\":true"))
-        assertTrue(scratchOut.contains("workspace_scratch_shell"))
+        assertTrue(scratchOut.contains("workspace_shell"))
 
         val artifact = TaskArtifact(
             id = "art_x",
@@ -1100,7 +1100,7 @@ class Wave1RuntimeFixTest {
     }
 
     @Test
-    fun `task_register_artifact routes tmp to active scratch shell after dynamic workspace grant`() = runBlocking {
+    fun `task_register_artifact uses shared tmp after dynamic workspace grant`() = runBlocking {
         val repo = TaskSessionRepository(TestTaskSessionDao())
         val artifactRepo = TaskArtifactRepository(TestTaskArtifactDao())
         val engine = newEngine(repo)
@@ -1114,7 +1114,6 @@ class Wave1RuntimeFixTest {
                 taskSession,
                 globalEnabledPacks = setOf(CapabilityPack.WORKSPACE),
             )
-            val scratchPaths = mutableListOf<String>()
             val workspacePaths = mutableListOf<String>()
             val tool = taskRegisterArtifactTool(
                 engine = engine,
@@ -1126,12 +1125,7 @@ class Wave1RuntimeFixTest {
                     workspacePaths += rootfsPath
                     out.write("FROM_WORKSPACE".toByteArray(Charsets.UTF_8))
                 },
-                scratchTmpExporter = { rootfsPath, out ->
-                    scratchPaths += rootfsPath
-                    out.write("FROM_SCRATCH".toByteArray(Charsets.UTF_8))
-                },
                 globalPacksProvider = { setOf(CapabilityPack.WORKSPACE) },
-                activeScratchShellProvider = { true },
             )
 
             val tmpRes = Json.parseToJsonElement(
@@ -1144,9 +1138,8 @@ class Wave1RuntimeFixTest {
             ).jsonObject
             assertEquals("true", tmpRes["ok"]?.jsonPrimitive?.content)
             val tmpArt = artifactRepo.getById(tmpRes["artifact_id"]!!.jsonPrimitive.content)!!
-            assertEquals("FROM_SCRATCH", tmpArt.content)
-            assertEquals(listOf("/tmp/scratch-result.md"), scratchPaths)
-            assertTrue("workspace exporter must not be used for active scratch /tmp", workspacePaths.isEmpty())
+            assertEquals("FROM_WORKSPACE", tmpArt.content)
+            assertEquals(listOf("/tmp/scratch-result.md"), workspacePaths)
 
             // Workspace paths remain exported from the bound workspace rootfs when granted.
             val wsRes = Json.parseToJsonElement(
@@ -1160,7 +1153,7 @@ class Wave1RuntimeFixTest {
             assertEquals("true", wsRes["ok"]?.jsonPrimitive?.content)
             val wsArt = artifactRepo.getById(wsRes["artifact_id"]!!.jsonPrimitive.content)!!
             assertEquals("FROM_WORKSPACE", wsArt.content)
-            assertEquals(listOf("/workspace/result.md"), workspacePaths)
+            assertEquals(listOf("/tmp/scratch-result.md", "/workspace/result.md"), workspacePaths)
         } finally {
             filesDir.deleteRecursively()
         }

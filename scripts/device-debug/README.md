@@ -142,7 +142,7 @@ using the same rule in `_common.py` and `DebugBridgeSupport.kt`).
 | `me.rerere.rikkahub.debug.action.PING` | quick | `result-ping.json` | ACK; verifies receiver/permission/startup |
 | `me.rerere.rikkahub.debug.action.IMPORT_CONFIG` | quick | `result-import-config.json` | Import redacted provider/search/flags/Telegram config |
 | `me.rerere.rikkahub.debug.action.STATUS` | quick | `result-status.json` | Redacted build/device/settings/workspaces/permissions/DB/Telegram diagnostics |
-| `me.rerere.rikkahub.debug.action.SHELL_PROBE` | detached | `result-shell-probe.json` | Fixed restricted scratch-shell probe on a READY workspace |
+| `me.rerere.rikkahub.debug.action.SHELL_PROBE` | detached | `result-shell-probe.json` | Fixed shared worker shell probe on a READY workspace |
 | `me.rerere.rikkahub.debug.action.MODEL_SEARCH_SMOKE` | detached | `result-model-search-smoke.json` | One tiny model generation + one search using imported settings |
 
 Example direct adb calls:
@@ -301,109 +301,17 @@ settings DataStore size). No key/token values, prompts, or message contents are 
 - Requires an existing workspace with `shellStatus == READY` and an installed rootfs. By
   default prefers the Main Bot assistant's bound READY workspace, else the first READY
   workspace; optional string extra `workspaceId` selects a specific one.
-- Uses the **same** restricted bind-mount and scratch overlay policy as `TaskScratchShell`
-  (`ScratchDirLayout` → `prepareScratchStaticOverlay` → `applyScratchDnsPatch` →
-  `buildRestrictedScratchBindMounts` → `executeRestrictedCommand`):
-  - task-private `/etc` is a minimal safe synthesized copy (safe `/etc/profile`, minimal
-    `passwd`/`group`, `nsswitch.conf`, explicit safe allow-list such as CA bundle / ld.so cache;
-    workspace `/etc/profile`, `shadow`, `/etc/ssh` keys and `/etc/ssl/private` are never copied);
-  - task-private `/opt`, `/usr/local` (with safe `uv`/`fd` shims), `/root`, `/home`, `/tmp`,
-    `/var` (writable root + `log/cache/tmp/lib/run`), `/run`, `/srv`, `/mnt`, `/media`,
-    `/dev/shm`; generated overlay content markers (`/etc/.rikkahub-scratch-marker`,
-    `/var/.rikkahub-scratch-marker`, `/root/.rikkahub-scratch-marker`,
-    `/usr/local/.rikkahub-scratch-marker`, `/opt/.rikkahub-scratch-marker`) prove the bind
-    targets are fresh task-private dirs, not a fallback to the shared workspace rootfs;
-  - **Host `/proc`, `/sys`, `/dev` are never bound in restricted mode**: task-private empty
-    `/proc` and `/sys` shadows plus a task-private `/dev` containing only explicitly safe
-    host device binds (`/dev/null`, `/dev/zero`, `/dev/random`, `/dev/urandom`, plus
-    `/dev/full`/`/dev/tty` when present). `/dev/fd`, `/dev/stdin`, `/dev/stdout`,
-    `/dev/stderr`, `/dev/core`, `/dev/ptmx`, `/dev/pts`, and `/proc/*/root|cwd|fd|exe` magic
-    links are absent/unavailable (they cannot expose the host filesystem);
-  - Alpine public keys are copied from bounded regular `*.pub` files under `/etc/apk/keys`
-    and (fallback) `/usr/share/apk/keys` (+ `/usr/share/apk/keys/<arch>`); private keys/user
-    configs are never copied. Alpine `/lib/apk/db` and Debian/Ubuntu
-    `/var/lib/dpkg/status` are copied task-private when present; Alpine repositories are
-    synthesized and shared-rootfs DNS patching is skipped;
-  - all overlay/device bind mounts use PRoot `noDeref` (`!`) so rootfs symlinks cannot
-    redirect private or deny mounts; every restricted launch validates required bind sources
-    with NOFOLLOW (missing/symlink/wrong-type source fails closed with exit 126 instead of
-    skipping the bind). Workspace shell kernel binds also use `!` targets;
-  - `0000` deny overlays for `/workspace`, `/sdcard`, `/skills`, `/shared`, `/upload`,
-    `/tool_outputs`; `/workspace` and `/sdcard` user data are never mounted/read. Targets
-    absent from the rootfs are not mounted and report `unavailable` (for example `/shared`
-    when the workspace rootfs has no such path).
-  - **Shared system dirs**: `/usr`, `/bin`, `/sbin`, `/lib`, `/lib64` are still reused
-    read/write from the bound workspace rootfs to provide the full toolchain (PRoot has no
-    native read-only bind). Avoid package-manager changes in scratch; `/usr/local` and `/opt`
-    are hidden, so `apt` writes to shared `/usr`/`/var` (not task-private) while global
-    npm/pip/cargo installs into task-private dirs are not guaranteed to match workspace
-    tooling.
-- Runs the fixed asset `app/src/debug/assets/debug/shell-probe.sh` (no arbitrary command
-  input): tool presence/versions, writable-dir tests using throwaway marker files, deny-path
-  boundary checks, overlay marker/forbidden-path checks, `/proc`/`/dev/fd` escape checks,
-  distro package-metadata readability (`/lib/apk/db`, `/var/lib/dpkg/status`; status
-  `readable` or distro-appropriate `missing`), `/etc/resolv.conf`, bounded DNS resolution of
-  `example.com`, `/tmp/rikka_probe_artifact.txt` creation, host-side no-follow export check,
-  and cleanup verification. Timeout 45s; layout under `cacheDir/debug-shell-probe/<uuid>` is
-  always cleaned in `finally`.
-- **Overlay and escape checks**:
-  - `OVERLAY` records: `etc_profile` (synthesized profile marker
-    `# RIKKA_SCRATCH_PROFILE_MARKER=task-private-v1`), the five overlay marker files above
-    (status must be `ok`), and `etc_shadow`/`etc_ssh`/`etc_ssl_private` (status must be
-    `absent` or `unreadable`; `present` fails closed). Any missing/symlink/mismatch marker or
-    readable forbidden path fails the overlay boundary.
-  - `ESCAPE` records: `/proc/self/root`, `/proc/self/cwd`, `/proc/self/fd`,
-    `/proc/self/exe`, `/proc/thread-self/root`, `/proc/thread-self/cwd`, `/dev/fd`,
-    `/dev/stdin`, `/dev/stdout`, `/dev/stderr`, `/dev/core` must all be `blocked`
-    (unavailable, not existing/symlink); any `exposed` status fails the escape boundary.
-  - `DISTRO` record: `alpine` requires `/lib/apk/db` `readable`; `debian` requires
-    `/var/lib/dpkg/status` `readable`; `unknown` allows either missing.
-- **Deny-path checks (`DENY` records)** — a successful `cd` alone is not trusted because
-  PRoot fake-root/busybox behavior can report 0000 directories as accessible. Before launch,
-  `DebugShellProbe` writes a random per-probe sentinel file inside the task-private
-  `layout.denyDir`, chmods it and `denyDir` to `0000`, and rewrites the script's placeholder
-  with that sentinel name (the sentinel is deleted by `layout.cleanup()` in `finally`).
-  The script then, per path, counts visible entries with shell globbing and runs `ls -A` via
-  fixed absolute paths (`/bin/ls`, `/usr/bin/ls`, `/bin/busybox`, `/usr/bin/busybox`, PATH
-  fallback) without ever printing file names or file contents, and may test writes only after
-  the sentinel proves the path is the task-private `denyDir`:
-  - `unavailable`: path missing / not mounted (`/shared` absent stays `unavailable`);
-  - `denied`: path exists but listing/access fails (safe);
-  - `empty_deny`: only the injected sentinel is visible, zero non-sentinel entries; this is
-    the task-private `denyDir`, so host/user data is blocked even when fake-root can list it.
-    The script may write and delete a throwaway marker `.rikka_probe_deny_write_test_<pid>` in
-    this private directory and reports `writeAllowed`/`writeCleanupOk`; it never writes to the
-    real `/workspace`. Safe only if sentinel is visible and any write marker was removed;
-  - `empty_unverified`: directory is listable/empty but the private sentinel is not visible,
-    so it cannot be proven to be the private `denyDir` (fails closed, not a pass);
-  - `leak`: one or more non-sentinel entries are visible (`entriesCount > 0`,
-    `contentLeak=true`); names/content are suppressed and this is a hard security failure.
-    `DENY` rows emit `DENY<TAB>path<TAB>status<TAB>entries<TAB>contentLeak<TAB>writeAllowed<TAB>writeCleanupOk<TAB>sentinelVisible<TAB>detail`.
-- Report fields: `ok` (requires probe completion with `exitCode == 0`, no timeout, no probe
-  error, `truncated:false`, a safe deny boundary (all six expected paths safe), a safe overlay
-  boundary (all profile/marker checks `ok`, forbidden paths absent/unreadable), a safe escape
-  boundary (all magic-link paths `blocked`), all fixed writable dirs `writable:true`,
-  readable package metadata rules satisfied, `/tmp` artifact created/exported/contentMatches,
-  and `cleanupVerified:true`), `workspace`, `exitCode`, `timedOut`, `truncated`, `distro`,
-  `tools`, `toolchain` (`requiredCount`/`presentCount`/`missing` exclude manual-only tools,
-  plus `manualOnlyCount`/`manualOnlyPresentCount`/`manualOnlyMissing`;
-  `complete = missing.isEmpty()`), `versions`, `writableDirs` (fixed expected list:
-  `/etc,/opt,/usr/local,/root,/home,/tmp,/var,/var/log,/var/cache,/var/tmp,/var/lib,/var/run,/run,/srv,/mnt,/media,/dev/shm`),
-  `denyBoundary` (`safe`, `missingPaths`, `dataLeakPaths`, `unsafePaths`), `deniedPaths` (per
-  path: `status`, `blocked`, `safe`, `entriesCount`, `contentLeak`, `writeTested`,
-  `writeAllowed`, `writeCleanupOk`, `privateSentinelVisible`, optional `detail`),
-  `overlayBoundary` (`safe`, `missing`, `unsafe`), `overlayChecks` (per check `status`,
-  `safe`, optional `detail`), `escapeBoundary` (`safe`, `missing`, `unsafe`), `escapePaths`
-  (per path `status`, `blocked`, `safe`, optional `detail`), `readablePaths`, `resolvConf`,
-  `dns`, `tmpArtifact`, `cleanupVerified`, optional `overlayWarnings`.
-  `blocked`/`safe` mean no host/user data is visible at that path (verified `empty_deny` still
-  counts as blocked/user-data-safe while preserving its `status`). Failure errors include
-  `deny_boundary_failed`, `overlay_boundary_failed`, `escape_boundary_failed`,
-  `writable_dirs_failed`, `readable_paths_failed`, `tmp_artifact_failed`,
-  `cleanup_unverified`, `probe_output_truncated`, `probe_timed_out`, `probe_exit_nonzero` with
-  fixed-path diagnostic `detail` only (no file names/contents). If no READY workspace exists,
-  returns `ok:false`, `error:"no_ready_workspace"` and the workspace list instead of mutating
-  data.
+- Runs `app/src/debug/assets/debug/shell-probe.sh` through the same `executeCommand` path as
+  a worker without the workspace pack (`shellMode: shared_worker`). The installed Linux system,
+  packages, kernel mounts, enabled app mounts and guest `/tmp` are shared. Only the real
+  `/workspace` and `/sdcard` mounts are omitted. This mode assumes cooperative agents.
+- Reports command availability and versions, package metadata readability, DNS diagnostics,
+  and `dataPaths`. The two guest paths should be `absent` or `empty`. Unexpected contents fail
+  the check without printing entry names. Empty directories alone cannot prove a mount is absent;
+  the PRoot argument tests verify which binds are actually requested.
+- The script writes one uniquely named marker under `/tmp`. The host reads it via the normal
+  workspace file API, verifies its contents and deletes just that marker. No system-directory
+  write tests or private filesystem copies are used.
 
 ## 3. Host scripts
 
@@ -507,16 +415,9 @@ scripts/device-debug/probe_shell.sh --require-toolchain --workspace-id <id>
 ```
 
 Triggers `SHELL_PROBE`, waits up to 90s, saves `shell-probe.json` under the output directory
-and prints a full summary plus per-path deny/overlay/escape diagnostics even when the report is
-not OK. Exits non-zero if the report is not OK, `exitCode != 0`/timed out, `truncated != false`,
-cleanup is unverified, any fixed writable dir is missing or fails, any expected deny path is
-missing or not safe (`leak`/`empty_unverified`/old `accessible`/missing
-`privateSentinelVisible`/failed write-marker cleanup all fail; `denied`/`unavailable` and
-verified `empty_deny` with `safe:true` pass), `denyBoundary/overlayBoundary/escapeBoundary.safe`
-is not true, any overlay profile/content marker is missing/mismatched, any forbidden overlay
-path is readable/present, any `/proc` or `/dev/fd` escape path is exposed/missing, package
-metadata paths are missing/`unreadable` or violate distro rules, or the `/tmp` artifact is not
-created/exported/content-matching. `--require-toolchain` additionally requires toolchain
+and prints a summary. Execution errors, timeouts, truncation, unexpected data paths, invalid
+package metadata, failed shared `/tmp` readback or unverified cleanup fail the health check.
+`--require-toolchain` additionally requires toolchain
 `complete:true` (required tools exclude manual-only `uv`); pass `--require-manual-tools` to
 also fail when manual-only tools such as `uv` are missing.
 
@@ -546,45 +447,19 @@ Recommended order: build → `setup_device.sh` → complete workspace onboarding
 `collect_diagnostics.py` → manual UI/Telegram/screen-safety checks → `setup_device.sh --revert`
 and cleanup.
 
-### (a) Workspace / temporary shell toolchain and isolation
+### (a) Shared worker shell and data mounts
 
 1. Install a READY workspace (onboarding/workspace hub). Optionally bind Main Bot:
    `push_config.py --workspace-name <name>`.
 2. `scripts/device-debug/probe_shell.sh --require-toolchain`.
-   Expected: `ok:true`, `exitCode:0`, `timedOut:false`, `truncated:false`; `toolchain
-   complete:true` with required tools `sh,bash,python3,node,git,rg,fd,jq,curl,ssh,zip` (`uv`
-   is manual-only and appears in `manualOnlyMissing` only if not installed; use
-   `--require-manual-tools` if uv is mandatory); all fixed `writableDirs`
-   (`/etc,/opt,/usr/local,/root,/home,/tmp,/var,/var/log,/var/cache,/var/tmp,/var/lib,/var/run,/run,/srv,/mnt,/media,/dev/shm`)
-   `writable:true`; `denyBoundary.safe:true` with no `missingPaths`/`dataLeakPaths`/
-   `unsafePaths`; all six `deniedPaths` (`/workspace,/sdcard,/skills,/shared,/upload,/tool_outputs`)
-   present with `safe:true` and `blocked:true`: status `denied` or `unavailable`, or
-   `empty_deny` with `privateSentinelVisible:true`, `entriesCount:0`, `contentLeak:false`,
-   and (if `writeTested`) `writeCleanupOk:true`; `/shared` is `unavailable` when not present
-   in the rootfs; no `leak`/`empty_unverified`/`accessible` status; `overlayBoundary.safe:true`
-   with `etc_profile` + five marker checks `ok` and `etc_shadow`/`etc_ssh`/`etc_ssl_private`
-   `absent`/`unreadable`; `escapeBoundary.safe:true` with all `/proc/self/root|cwd|fd|exe`,
-   `/proc/thread-self/root|cwd`, `/dev/fd|stdin|stdout|stderr|core` `blocked`; `distro` matches
-   the rootfs and its matching package metadata is `readable` (`/lib/apk/db` on Alpine,
-   `/var/lib/dpkg/status` on Debian; never `unreadable`); `resolvConf` and `dns` are collected
-   for diagnostics only (not part of the probe exit-code health gate; nameserver/DNS depends on
-   device networking); `tmpArtifact.createdOnGuestTmp`, `exportedNoFollow`, and
-   `contentMatches` true; `cleanupVerified:true`.
+   Expected: `shellMode:shared_worker`, `ok:true`, `exitCode:0`, `timedOut:false`,
+   `truncated:false`, `cleanupVerified:true` and `toolchain.complete:true`.
 3. Manual real-task checks (LLM + UI):
-   - Ask Main Bot to run a task with scratch shell: e.g. check `command -v` for the toolchain,
-     write/read `/tmp/probe.txt`, verify `/workspace` and `/sdcard` expose no host/user entries
-     (they may fail with EACCES or appear as an empty task-private deny dir under PRoot
-     fake-root; never list/read real workspace files), register `/tmp/probe.txt` as an artifact
-     via `task_register_artifact`. Confirm artifact appears in task detail; confirm temporary
-     shell files are gone after the task/turn ends.
-   - Dynamic grant/revoke: ask a task to request `workspace` capability via
-     `task_request_capability`; in the escalation UI approve only for this task (or reject),
-     then confirm `/workspace` becomes available only after grant and is denied again after
-     revoke/new scratch shell. Check `STATUS` workspaces/assistant binding and no leftover
-     `cache/task-shells/*` or `cache/debug-shell-probe/*` dirs via `collect_diagnostics.py`
-     listing (or `adb exec-out run-as ... ls -la cache`).
-   - Workspace shell: grant workspace pack and run a task writing `/workspace/probe.txt`; verify
-     persistence and `/sdcard` behavior per workspace `sdcardMode`.
+   - Without the workspace pack, verify Python/pip imports and Node/npm versions match the
+     installed environment. Write a uniquely named result under `/tmp` and register it with
+     `task_register_artifact`. Read it from a second task bound to the same workspace.
+   - Grant and revoke `workspace` and check that the same `/tmp` file remains readable. Verify
+     `/workspace` and authorized `/sdcard` access only while granted. Remove only the test file.
 4. If no workspace is READY, `SHELL_PROBE` reports `no_ready_workspace`; this is expected (it
    never installs or creates one). Rootfs download/install needs network; emulator vs physical
    device network/proxy differences apply.
@@ -758,34 +633,8 @@ no longer needed.
   rerun `setup_device.sh --skip-install` (or re-enable the service) after force-stopping, and
   check `STATUS.permissions.accessibilityCrashedHint`/`accessibilityRunning` if automation
   starts failing with service-not-active or screenshot `internal_error`.
-- `SHELL_PROBE` needs an already-READY workspace rootfs; it follows the latest scratch overlay
-  contract: task-private minimal safe `/etc`, `/opt`, `/usr/local` (with `uv`/`fd` shims),
-  `/srv`, `/mnt`, `/media`, `/root`, `/home`, `/tmp`, `/var` (writable log/cache/tmp/lib/run),
-  `/run`, `/dev/shm`; task-private empty `/proc` and `/sys` shadows and a `/dev` shadow with
-  only safe device binds (no `/dev/fd` or `/dev/std*`); task-private `/lib/apk/db` (Alpine) or
-  dpkg status (Debian) and bounded Alpine public keys (`*.pub` only); no-deref overlay/device
-  binds and deny mounts. Restricted launches never bind host `/dev`, `/proc`, or `/sys`.
-  `/usr`, `/bin`, `/sbin`, `/lib`, `/lib64` are still reused read/write from the workspace
-  rootfs because PRoot has no native read-only bind — avoid modifying system dirs/package
-  manager in scratch. `uv` is manual-only and may be absent depending on how the toolchain was
-  installed (`overlayWarnings`/`manualOnlyMissing` report it). Deny-path probing relies on a
-  per-probe random sentinel in task-private `denyDir`; PRoot fake-root may make
-  `cd`/permission checks appear to succeed on 0000 dirs, so the probe only treats a path as
-  safe when it is `denied`/`unavailable` or a verified sentinel-only `empty_deny`, and flags
-  any visible non-sentinel entry as a leak. If the rootfs lacks both `ls`/`busybox` and
-  shell-visible sentinel metadata, an existing empty path fails closed as `empty_unverified`.
-  Hiding `/proc`/`/sys` and omitting `/dev/fd`, `/dev/std*`, `/dev/pts`, `/dev/ptmx` means
-  tools that hard-require procfs/process substitution (e.g. `ps`/`top`/`free`, bash `<(...)`)
-  may degrade or fail; core `sh/bash/python3/node/git/rg/fd/jq/curl/ssh/zip` remain the target
-  toolchain. Overlay source directories are validated/rebuild+reseeded with NOFOLLOW before
-  every scratch command (a command after guest `rm -rf /etc` never silently falls back to the
-  shared rootfs; invalid/unrecoverable state returns `scratch_overlay_failed` JSON without an
-  `exitCode` field, while ProotShellRunner security rejections report `exitCode: 126`).
-  Alpine `apk` signature verification keys are seeded only from public `*.pub` files; `apt`
-  writes to shared `/usr` and `/var` (not task-private and can persist across tasks in the bound
-  workspace), while global npm/pip/cargo installs into `/usr/local`, `/opt`, or `/root` land in
-  task-private/ephemeral dirs and are not guaranteed to match workspace tooling — avoid
-  package-manager/global changes in scratch.
+- `SHELL_PROBE` requires a READY workspace. Workers share a writable Linux system; leave
+  persistent settings and global packages unchanged. Restart or `clean_tmp` clears guest `/tmp`.
 - Detached `SHELL_PROBE`/`MODEL_SEARCH_SMOKE` work assumes the app process stays alive long
   enough to finish and write its report; if the device kills the process, re-run.
 - Telegram service start from a broadcast is best-effort and may be blocked by background

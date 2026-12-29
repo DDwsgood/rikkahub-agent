@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Trigger the debug-only SHELL_PROBE action and summarize the restricted scratch-shell report."""
+"""Trigger the debug-only SHELL_PROBE action and summarize the worker shell report."""
 from __future__ import annotations
 
 import argparse
@@ -38,6 +38,9 @@ def build_parser() -> argparse.ArgumentParser:
     return parser
 
 
+SHARED_DATA_PATHS = ("/workspace", "/sdcard")
+
+# Pre-shared-worker builds reported private overlay checks.
 EXPECTED_DENY_PATHS = (
     "/workspace",
     "/sdcard",
@@ -212,6 +215,70 @@ def evaluate_report(report: Dict[str, Any]) -> Dict[str, Any]:
     if report.get("truncated") is not False:
         failures.append(f"truncated={report.get('truncated')} (expected false)")
 
+    distro = report.get("distro")
+    if distro not in VALID_DISTROS:
+        failures.append(f"distro={distro!r} (expected alpine/debian/unknown)")
+
+    if report.get("shellMode") == "shared_worker":
+        paths = _as_dict(report.get("dataPaths"))
+        for path in SHARED_DATA_PATHS:
+            if paths.get(path) not in ("absent", "empty"):
+                failures.append(f"unexpected or missing data path status: {path}")
+        details = {"dataPaths": paths}
+    else:
+        details = _evaluate_legacy_mounts(report, failures)
+
+    reads = _as_dict(report.get("readablePaths"))
+    read_statuses = {
+        path: (info.get("status") if isinstance(info, dict) else None)
+        for path, info in reads.items()
+    }
+    missing_reads = [path for path in EXPECTED_READ_PATHS if path not in reads]
+    bad_reads = [
+        path
+        for path, info in reads.items()
+        if not isinstance(info, dict) or info.get("status") not in ("readable", "missing")
+    ]
+    if missing_reads:
+        failures.append(f"missing readablePaths={missing_reads}")
+    if bad_reads:
+        failures.append(f"unreadable package metadata paths={bad_reads}")
+    if distro == "alpine" and read_statuses.get("/lib/apk/db") != "readable":
+        failures.append(
+            f"alpine /lib/apk/db status={read_statuses.get('/lib/apk/db')!r} (expected readable)"
+        )
+    if distro == "debian" and read_statuses.get("/var/lib/dpkg/status") != "readable":
+        failures.append(
+            "debian /var/lib/dpkg/status status="
+            f"{read_statuses.get('/var/lib/dpkg/status')!r} (expected readable)"
+        )
+
+    artifact = _as_dict(report.get("tmpArtifact"))
+    if artifact.get("createdOnGuestTmp") is not True:
+        failures.append("tmpArtifact.createdOnGuestTmp!=true")
+    if artifact.get("exportedNoFollow") is not True:
+        failures.append("tmpArtifact.exportedNoFollow!=true")
+    if artifact.get("contentMatches") is not True:
+        failures.append("tmpArtifact.contentMatches!=true")
+    if _as_int(artifact.get("guestReportedBytes")) <= 0:
+        failures.append("tmpArtifact.guestReportedBytes<=0")
+    if _as_int(artifact.get("exportedBytes")) <= 0:
+        failures.append("tmpArtifact.exportedBytes<=0")
+    if report.get("cleanupVerified") is not True:
+        failures.append("cleanupVerified!=true")
+
+    return {
+        **details,
+        "failures": failures,
+        "distro": distro,
+        "reads": reads,
+        "read_statuses": read_statuses,
+        "missing_reads": missing_reads,
+        "bad_reads": bad_reads,
+    }
+
+
+def _evaluate_legacy_mounts(report: Dict[str, Any], failures: list[str]) -> Dict[str, Any]:
     writes = _as_dict(report.get("writableDirs"))
     bad_writes = [
         path
@@ -254,10 +321,6 @@ def evaluate_report(report: Dict[str, Any]) -> Dict[str, Any]:
     boundary = _as_dict(report.get("denyBoundary"))
     if boundary.get("safe") is not True:
         failures.append(f"denyBoundary.safe={boundary.get('safe')} (expected true)")
-
-    distro = report.get("distro")
-    if distro not in VALID_DISTROS:
-        failures.append(f"distro={distro!r} (expected alpine/debian/unknown)")
 
     overlays = _as_dict(report.get("overlayChecks"))
     overlay_results: Dict[str, Dict[str, Any]] = {}
@@ -305,47 +368,7 @@ def evaluate_report(report: Dict[str, Any]) -> Dict[str, Any]:
     if escape_boundary.get("safe") is not True:
         failures.append(f"escapeBoundary.safe={escape_boundary.get('safe')} (expected true)")
 
-    reads = _as_dict(report.get("readablePaths"))
-    read_statuses = {
-        path: (info.get("status") if isinstance(info, dict) else None)
-        for path, info in reads.items()
-    }
-    missing_reads = [path for path in EXPECTED_READ_PATHS if path not in reads]
-    bad_reads = [
-        path
-        for path, info in reads.items()
-        if not isinstance(info, dict) or info.get("status") not in ("readable", "missing")
-    ]
-    if missing_reads:
-        failures.append(f"missing readablePaths={missing_reads}")
-    if bad_reads:
-        failures.append(f"unreadable package metadata paths={bad_reads}")
-    if distro == "alpine" and read_statuses.get("/lib/apk/db") != "readable":
-        failures.append(
-            f"alpine /lib/apk/db status={read_statuses.get('/lib/apk/db')!r} (expected readable)"
-        )
-    if distro == "debian" and read_statuses.get("/var/lib/dpkg/status") != "readable":
-        failures.append(
-            "debian /var/lib/dpkg/status status="
-            f"{read_statuses.get('/var/lib/dpkg/status')!r} (expected readable)"
-        )
-
-    artifact = _as_dict(report.get("tmpArtifact"))
-    if artifact.get("createdOnGuestTmp") is not True:
-        failures.append("tmpArtifact.createdOnGuestTmp!=true")
-    if artifact.get("exportedNoFollow") is not True:
-        failures.append("tmpArtifact.exportedNoFollow!=true")
-    if artifact.get("contentMatches") is not True:
-        failures.append("tmpArtifact.contentMatches!=true")
-    if _as_int(artifact.get("guestReportedBytes")) <= 0:
-        failures.append("tmpArtifact.guestReportedBytes<=0")
-    if _as_int(artifact.get("exportedBytes")) <= 0:
-        failures.append("tmpArtifact.exportedBytes<=0")
-    if report.get("cleanupVerified") is not True:
-        failures.append("cleanupVerified!=true")
-
     return {
-        "failures": failures,
         "writes": writes,
         "bad_writes": bad_writes,
         "missing_writes": missing_writes,
@@ -355,7 +378,6 @@ def evaluate_report(report: Dict[str, Any]) -> Dict[str, Any]:
         "missing_denies": missing_denies,
         "unsafe_denies": unsafe_denies,
         "leak_denies": leak_denies,
-        "distro": distro,
         "overlays": overlays,
         "overlay_results": overlay_results,
         "missing_overlays": missing_overlays,
@@ -364,10 +386,6 @@ def evaluate_report(report: Dict[str, Any]) -> Dict[str, Any]:
         "escape_results": escape_results,
         "missing_escapes": missing_escapes,
         "unsafe_escapes": unsafe_escapes,
-        "reads": reads,
-        "read_statuses": read_statuses,
-        "missing_reads": missing_reads,
-        "bad_reads": bad_reads,
     }
 
 
@@ -422,9 +440,45 @@ def print_summary(report: Dict[str, Any], out_path: Path) -> bool:
     ]
     print(f"tools present: {', '.join(present)}")
     versions = _as_dict(report.get("versions"))
-    for name in ("bash", "python3", "node", "git", "rg", "fd", "jq", "curl", "ssh", "zip", "uv"):
+    for name in ("bash", "python3", "pip3", "node", "npm", "git", "rg", "fd", "jq", "curl", "ssh", "zip", "uv"):
         if name in versions:
             print(f"  {name}: {versions[name]}")
+    if "dataPaths" in evaluation:
+        print(f"shared worker data paths: {evaluation['dataPaths']}")
+    else:
+        _print_legacy_mounts(evaluation)
+    reads = evaluation["reads"]
+    read_statuses = evaluation["read_statuses"]
+    bad_reads = evaluation["bad_reads"]
+    if read_statuses:
+        print(f"readable paths: {read_statuses}")
+    if evaluation["missing_reads"]:
+        print(f"WARNING: missing package metadata paths: {evaluation['missing_reads']}")
+    if bad_reads:
+        print(f"WARNING: unreadable package metadata paths: {bad_reads}")
+    resolv = report.get("resolvConf") or []
+    print(f"resolv.conf: {' | '.join(resolv) if resolv else '(empty)'}")
+    dns = _as_dict(report.get("dns"))
+    print(f"dns tested={dns.get('tested')} ok={dns.get('ok')} detail={dns.get('detail')}")
+    artifact = _as_dict(report.get("tmpArtifact"))
+    print(
+        "tmp artifact: "
+        f"created={artifact.get('createdOnGuestTmp')} exported={artifact.get('exportedNoFollow')} "
+        f"bytes={artifact.get('exportedBytes')} contentMatches={artifact.get('contentMatches')}"
+    )
+    print(f"cleanupVerified: {report.get('cleanupVerified')}")
+    warnings = report.get("overlayWarnings")
+    if warnings:
+        print(f"overlayWarnings: {warnings}")
+    if report.get("stderrTail"):
+        print(f"stderrTail: {str(report.get('stderrTail'))[:500]}")
+    failures = evaluation["failures"]
+    if failures:
+        print(f"probe health check failed: {'; '.join(failures)}")
+    return not failures
+
+
+def _print_legacy_mounts(evaluation: Dict[str, Any]) -> None:
     writes = evaluation["writes"]
     bad_writes = evaluation["bad_writes"]
     print(f"writable dirs: {len(writes) - len(bad_writes)}/{len(writes)} ok; failed={bad_writes}")
@@ -494,35 +548,6 @@ def print_summary(report: Dict[str, Any], out_path: Path) -> bool:
     for path in evaluation["unsafe_escapes"]:
         info = _as_dict(escapes.get(path))
         print(f"  WARNING: {path} status={info.get('status')} detail={info.get('detail')}")
-    reads = evaluation["reads"]
-    read_statuses = evaluation["read_statuses"]
-    bad_reads = evaluation["bad_reads"]
-    if read_statuses:
-        print(f"readable paths: {read_statuses}")
-    if evaluation["missing_reads"]:
-        print(f"WARNING: missing package metadata paths: {evaluation['missing_reads']}")
-    if bad_reads:
-        print(f"WARNING: unreadable package metadata paths: {bad_reads}")
-    resolv = report.get("resolvConf") or []
-    print(f"resolv.conf: {' | '.join(resolv) if resolv else '(empty)'}")
-    dns = _as_dict(report.get("dns"))
-    print(f"dns tested={dns.get('tested')} ok={dns.get('ok')} detail={dns.get('detail')}")
-    artifact = _as_dict(report.get("tmpArtifact"))
-    print(
-        "tmp artifact: "
-        f"created={artifact.get('createdOnGuestTmp')} exported={artifact.get('exportedNoFollow')} "
-        f"bytes={artifact.get('exportedBytes')} contentMatches={artifact.get('contentMatches')}"
-    )
-    print(f"cleanupVerified: {report.get('cleanupVerified')}")
-    warnings = report.get("overlayWarnings")
-    if warnings:
-        print(f"overlayWarnings: {warnings}")
-    if report.get("stderrTail"):
-        print(f"stderrTail: {str(report.get('stderrTail'))[:500]}")
-    failures = evaluation["failures"]
-    if failures:
-        print(f"probe health check failed: {'; '.join(failures)}")
-    return not failures
 
 
 def main() -> int:

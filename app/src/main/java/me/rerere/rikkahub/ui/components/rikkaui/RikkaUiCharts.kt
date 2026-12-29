@@ -42,6 +42,9 @@ import androidx.compose.ui.graphics.drawscope.drawIntoCanvas
 import androidx.compose.ui.graphics.nativeCanvas
 import androidx.compose.ui.graphics.toArgb
 import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -52,6 +55,7 @@ import kotlin.math.atan2
 import kotlin.math.cos
 import kotlin.math.max
 import kotlin.math.min
+import kotlin.math.pow
 import kotlin.math.sin
 
 internal data class ChartSeriesData(
@@ -87,8 +91,11 @@ internal fun RikkaChartView(
     heightDp: Float,
     unit: String?,
     palette: SvgPalette,
+    title: String? = null,
     goal: Double? = null,
     goalLabel: String? = null,
+    formatProp: Any? = null,
+    colorProp: Any? = null,
     animate: Boolean = false,
     isDragging: Boolean = false,
     unclosedStreaming: Boolean = false,
@@ -101,6 +108,31 @@ internal fun RikkaChartView(
         rikkaAnimatedValue(targetParsed, animate && !isDragging, ::interpolateChart).value
     }
     var activeIndex by remember(rawData) { mutableStateOf<Int?>(null) }
+
+    val formatFn = formatProp as? RikkaUiExpr.PureArrow
+    val colorFn = colorProp as? RikkaUiExpr.PureArrow
+    val staticColorToken = colorProp as? String
+    val fmtChartVal: (Double, String, String) -> String = { v, lbl, seriesKey ->
+        val custom = if (formatFn != null) {
+            try {
+                val res = RikkaUiExpr.withFreshStepBudget { formatFn.call(listOf(v, lbl, seriesKey)) }
+                RikkaUiExpr.displayValue(res)
+            } catch (_: Throwable) { null }
+        } else null
+        custom ?: (RikkaUiExpr.formatNum(v) + unit.orEmpty())
+    }
+    val pointColor: (Double, String, String, Int, Color) -> Color = { v, lbl, seriesKey, idx, fallback ->
+        when {
+            colorFn != null -> {
+                val token = try {
+                    RikkaUiExpr.withFreshStepBudget { colorFn.call(listOf(v, lbl, seriesKey, idx.toDouble())) }?.toString()
+                } catch (_: Throwable) { null }
+                if (!token.isNullOrBlank()) toneColor(token, palette, fallback) else fallback
+            }
+            !staticColorToken.isNullOrBlank() -> toneColor(staticColorToken, palette, fallback)
+            else -> fallback
+        }
+    }
 
     if (parsed.labels.isEmpty() || parsed.series.isEmpty()) {
         Column(modifier = modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(6.dp)) {
@@ -130,10 +162,46 @@ internal fun RikkaChartView(
     val chartHeight = if (heightDp > 20f) heightDp.coerceIn(36f, 380f).dp
     else if (isSpark) 44.dp else if (isRound || isRadar) 216.dp else 196.dp
 
+    val chartDesc = buildString {
+        if (!title.isNullOrBlank()) append(title).append(' ')
+        append(normalizedType)
+        if (!unit.isNullOrBlank()) append(" (").append(unit).append(')')
+    }
+
     Column(
-        modifier = modifier.fillMaxWidth(),
+        modifier = modifier
+            .fillMaxWidth()
+            .semantics { contentDescription = chartDesc },
         verticalArrangement = Arrangement.spacedBy(8.dp),
     ) {
+        if (!isSpark && (!title.isNullOrBlank() || !unit.isNullOrBlank())) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                if (!title.isNullOrBlank()) {
+                    Text(
+                        text = title,
+                        fontSize = 13.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        color = MaterialTheme.colorScheme.onSurface,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.weight(1f, fill = false),
+                    )
+                }
+                if (!unit.isNullOrBlank()) {
+                    Text(
+                        text = "单位：$unit",
+                        fontSize = 11.sp,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                }
+            }
+        }
         // Active tap readout pill
         val active = activeIndex?.takeIf { it in parsed.labels.indices }
         if (active != null && !isSpark) {
@@ -161,12 +229,13 @@ internal fun RikkaChartView(
                 ) {
                     parsed.series.forEach { s ->
                         val v = s.values.getOrElse(active) { 0.0 }
-                        val formatted = RikkaUiExpr.formatNum(v) + unit.orEmpty()
+                        val formatted = fmtChartVal(v, parsed.labels[active], s.key)
+                        val c = pointColor(v, parsed.labels[active], s.key, active, s.color)
                         Text(
                             text = if (parsed.series.size > 1) "${s.label}: $formatted" else formatted,
                             fontSize = 12.sp,
                             fontWeight = FontWeight.Bold,
-                            color = s.color,
+                            color = c,
                             maxLines = 1,
                             overflow = TextOverflow.Ellipsis,
                         )
@@ -183,6 +252,8 @@ internal fun RikkaChartView(
                     isPie = normalizedType == "pie",
                     activeIndex = active,
                     palette = palette,
+                    pointColor = pointColor,
+                    fmtChartVal = fmtChartVal,
                     onSelect = { activeIndex = if (activeIndex == it) null else it },
                     modifier = Modifier
                         .fillMaxWidth()
@@ -216,7 +287,7 @@ internal fun RikkaChartView(
                             )
                         }
                         Text(
-                            goalLabel?.takeIf { it.isNotBlank() } ?: ("目标 " + formatCompactTick(goal) + unit.orEmpty()),
+                            goalLabel?.takeIf { it.isNotBlank() } ?: ("目标 " + if (formatFn != null) fmtChartVal(goal, "", "") else (formatCompactTick(goal) + unit.orEmpty())),
                             color = palette.warning, fontSize = 12.sp, fontWeight = FontWeight.SemiBold,
                             maxLines = 1, overflow = TextOverflow.Ellipsis,
                         )
@@ -228,6 +299,8 @@ internal fun RikkaChartView(
                     activeIndex = active,
                     palette = palette,
                     goal = goal,
+                    pointColor = pointColor,
+                    fmtTick = if (formatFn != null) { v -> fmtChartVal(v, "", "") } else null,
                     onSelect = { activeIndex = if (activeIndex == it) null else it },
                     modifier = Modifier
                         .fillMaxWidth()
@@ -245,8 +318,9 @@ internal fun RikkaChartView(
                 if (isRound) {
                     val s = parsed.series.first()
                     parsed.labels.forEachIndexed { idx, lbl ->
-                        val c = palette.chartColors[idx % palette.chartColors.size]
-                        val v = RikkaUiExpr.formatNum(s.values.getOrElse(idx) { 0.0 }) + unit.orEmpty()
+                        val valNum = s.values.getOrElse(idx) { 0.0 }
+                        val c = pointColor(valNum, lbl, s.key, idx, palette.chartColors[idx % palette.chartColors.size])
+                        val v = fmtChartVal(valNum, lbl, s.key)
                         LegendDot(color = c, label = "$lbl ($v)")
                     }
                 } else {
@@ -310,6 +384,8 @@ private fun RikkaCartesianChart(
     activeIndex: Int?,
     palette: SvgPalette,
     goal: Double? = null,
+    pointColor: (Double, String, String, Int, Color) -> Color = { _, _, _, _, fallback -> fallback },
+    fmtTick: ((Double) -> String)? = null,
     onSelect: (Int) -> Unit,
     modifier: Modifier = Modifier,
 ) {
@@ -338,30 +414,29 @@ private fun RikkaCartesianChart(
     val span = (rawMax - rawMin).takeIf { it > 1e-9 } ?: 1.0
     val isSpark = type == "spark"
     val isBar = type == "bar" || isStackedBar || type !in setOf("line", "area", "spark")
+    val fontScale = LocalDensity.current.fontScale.coerceIn(0.8f, 1.8f)
 
     Canvas(
-        modifier = modifier.pointerInput(count, isBar, isSpark) {
+        modifier = modifier.pointerInput(count, isBar, isSpark, fontScale) {
             detectTapGestures { offset ->
                 if (count <= 0) return@detectTapGestures
-                val leftPad = if (isSpark) 4f else 38.dp.toPx()
+                val leftPad = if (isSpark) 4f else (38f * fontScale).dp.toPx()
                 val rightPad = if (isSpark) 4f else 8.dp.toPx()
                 val plotW = (size.width - leftPad - rightPad).coerceAtLeast(1f)
                 val rel = ((offset.x - leftPad) / plotW).coerceIn(0f, 1f)
                 val idx = if (isBar || count == 1) {
                     (rel.coerceAtMost(0.9999f) * count).toInt().coerceIn(0, count - 1)
                 } else {
-                    (rel * (count - 1)).toInt().let {
-                        kotlin.math.round(rel * (count - 1)).toInt().coerceIn(0, count - 1)
-                    }
+                    kotlin.math.round(rel * (count - 1)).toInt().coerceIn(0, count - 1)
                 }
                 onSelect(idx)
             }
         }
     ) {
-        val leftPad = if (isSpark) 4f else 38.dp.toPx()
+        val leftPad = if (isSpark) 4f else (38f * fontScale).dp.toPx()
         val rightPad = if (isSpark) 4f else 8.dp.toPx()
         val topPad = if (isSpark) 4f else 10.dp.toPx()
-        val bottomPad = if (isSpark) 4f else 24.dp.toPx()
+        val bottomPad = if (isSpark) 4f else (24f * fontScale).dp.toPx()
         val plotW = (size.width - leftPad - rightPad).coerceAtLeast(1f)
         val plotH = (size.height - topPad - bottomPad).coerceAtLeast(1f)
 
@@ -390,7 +465,7 @@ private fun RikkaCartesianChart(
                 val tickVal = rawMin + span * frac
                 drawIntoCanvas { canvas ->
                     canvas.nativeCanvas.drawText(
-                        formatCompactTick(tickVal),
+                        fmtTick?.invoke(tickVal) ?: formatCompactTick(tickVal),
                         leftPad - 6.dp.toPx(),
                         y + 3.5.dp.toPx(),
                         labelPaint,
@@ -421,7 +496,8 @@ private fun RikkaCartesianChart(
                         yFor(t) to yFor(negAcc)
                     }
                     val h = (segBot - segTop).coerceAtLeast(2f)
-                    val barColor = if (dim) s.color.copy(alpha = 0.45f) else s.color
+                    val baseCol = pointColor(v, parsed.labels[i], s.key, i, s.color)
+                    val barColor = if (dim) baseCol.copy(alpha = 0.45f) else baseCol
                     val cr = if (sIdx == lastPosIdx) CornerRadius(4.dp.toPx(), 4.dp.toPx()) else CornerRadius(1.dp.toPx(), 1.dp.toPx())
                     drawRoundRect(
                         color = barColor,
@@ -447,7 +523,8 @@ private fun RikkaCartesianChart(
                     val h = (botY - topY).coerceAtLeast(2f)
                     val bx = groupX + sIdx * singleBarW
                     val dim = activeIndex != null && activeIndex != i
-                    val barColor = if (dim) s.color.copy(alpha = 0.45f) else s.color
+                    val baseCol = pointColor(v, parsed.labels[i], s.key, i, s.color)
+                    val barColor = if (dim) baseCol.copy(alpha = 0.45f) else baseCol
                     drawRoundRect(
                         brush = Brush.verticalGradient(listOf(barColor, barColor.copy(alpha = 0.72f))),
                         topLeft = Offset(bx, topY),
@@ -497,9 +574,11 @@ private fun RikkaCartesianChart(
                 if (!isSpark && count <= 24) {
                     pts.forEachIndexed { idx, pt ->
                         val isActive = activeIndex == idx
+                        val v = s.values.getOrElse(idx) { 0.0 }
+                        val pCol = pointColor(v, parsed.labels[idx], s.key, idx, s.color)
                         drawCircle(
-                            color = s.color,
-                            radius = if (isActive) 5.dp.toPx() else 3.dp.toPx(),
+                            color = pCol,
+                            radius = if (isActive) 5.dp.toPx() else 3.2.dp.toPx(),
                             center = pt,
                         )
                     }
@@ -520,25 +599,51 @@ private fun RikkaCartesianChart(
             )
         }
 
-        // X-axis category labels (auto-thinned so labels never collide on mobile)
+        // X-axis category labels (auto-thinned and truncated by slot width & CJK/ASCII weights)
         if (!isSpark && count > 0) {
             val step = max(1, (count + 4) / 5)
+            val axisFontPx = 10.sp.toPx()
             val xPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
                 color = palette.mutedForeground.toArgb()
-                textSize = 10.sp.toPx()
+                textSize = axisFontPx
                 textAlign = Paint.Align.CENTER
+            }
+            val slotW = if (isBar) (plotW / max(1, count)) else if (count > 1) (plotW * step) / (count - 1) else plotW
+            val maxUnits = if (isBar) {
+                max(4.5f, (slotW - 4.dp.toPx()) / max(8f, axisFontPx))
+            } else {
+                max(4.5f, 8f / fontScale)
             }
             for (i in 0 until count step step) {
                 val x = if (isBar) leftPad + (i + 0.5f) * (plotW / count)
                 else if (count == 1) leftPad + plotW / 2f
                 else leftPad + plotW * i / (count - 1)
-                val lbl = parsed.labels[i].let { if (it.length > 8) it.take(7) + "…" else it }
+                val lbl = truncateChartLabel(parsed.labels[i], maxUnits)
                 drawIntoCanvas { canvas ->
                     canvas.nativeCanvas.drawText(lbl, x, size.height - 4.dp.toPx(), xPaint)
                 }
             }
         }
     }
+}
+
+internal fun truncateChartLabel(text: String, maxUnits: Float): String {
+    var units = 0f
+    val out = StringBuilder()
+    for (ch in text) {
+        val w = if (ch.code > 127) 1.0f else 0.58f
+        if (units + w > maxUnits) {
+            while (out.length > 1 && units + 0.7f > maxUnits) {
+                val last = out[out.length - 1]
+                units -= if (last.code > 127) 1.0f else 0.58f
+                out.setLength(out.length - 1)
+            }
+            return out.toString() + "…"
+        }
+        out.append(ch)
+        units += w
+    }
+    return text
 }
 
 @Composable
@@ -558,6 +663,7 @@ private fun RikkaRadarChart(
     }
     val allVals = parsed.series.flatMap { it.values }.filter { it.isFinite() && it >= 0.0 }
     val maxVal = (allVals.maxOrNull() ?: 100.0).let { if (it <= 1e-6) 100.0 else it }
+    val fontScale = LocalDensity.current.fontScale.coerceIn(0.8f, 1.8f)
 
     Canvas(
         modifier = modifier.pointerInput(axes) {
@@ -573,7 +679,8 @@ private fun RikkaRadarChart(
     ) {
         val cx = size.width / 2f
         val cy = size.height / 2f
-        val radius = (min(size.width, size.height) * 0.36f).coerceAtLeast(36f)
+        val radiusFactor = 0.36f / fontScale.coerceAtLeast(1f).toDouble().pow(0.45).toFloat()
+        val radius = (min(size.width, size.height) * radiusFactor).coerceAtLeast(32f)
         val levels = 4
 
         fun vertex(axis: Int, frac: Float): Offset {
@@ -662,6 +769,8 @@ private fun RikkaDonutChart(
     isPie: Boolean,
     activeIndex: Int?,
     palette: SvgPalette,
+    pointColor: (Double, String, String, Int, Color) -> Color = { _, _, _, _, fallback -> fallback },
+    fmtChartVal: ((Double, String, String) -> String)? = null,
     onSelect: (Int) -> Unit,
     modifier: Modifier = Modifier,
 ) {
@@ -700,7 +809,7 @@ private fun RikkaDonutChart(
         var startAngle = -90f
         positiveVals.forEachIndexed { i, v ->
             val sweep = (v / total * 360.0).toFloat()
-            val c = palette.chartColors[i % palette.chartColors.size]
+            val c = pointColor(v, labels.getOrElse(i) { "" }, series.key, i, palette.chartColors[i % palette.chartColors.size])
             val finalColor = if (activeIndex != null && activeIndex != i) c.copy(alpha = 0.42f) else c
             if (isPie) {
                 drawArc(finalColor, startAngle, sweep, useCenter = true, topLeft = topLeft, size = arcSize)
@@ -720,18 +829,30 @@ private fun RikkaDonutChart(
 
         if (!isPie) {
             val centerText = if (activeIndex != null && activeIndex in labels.indices) {
-                RikkaUiExpr.formatNum(positiveVals[activeIndex])
+                fmtChartVal?.invoke(positiveVals[activeIndex], labels[activeIndex], series.key)
+                    ?: RikkaUiExpr.formatNum(positiveVals[activeIndex])
             } else {
                 formatCompactTick(total)
             }
+            val subText = if (activeIndex != null && activeIndex in labels.indices) {
+                truncateChartLabel(labels[activeIndex], 6f)
+            } else {
+                "合计"
+            }
             val p = Paint(Paint.ANTI_ALIAS_FLAG).apply {
                 color = palette.foreground.toArgb()
-                textSize = 16.sp.toPx()
+                textSize = 15.5.sp.toPx()
                 textAlign = Paint.Align.CENTER
                 isFakeBoldText = true
             }
+            val subP = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                color = palette.mutedForeground.toArgb()
+                textSize = 11.sp.toPx()
+                textAlign = Paint.Align.CENTER
+            }
             drawIntoCanvas { canvas ->
-                canvas.nativeCanvas.drawText(centerText, size.width / 2f, size.height / 2f + 6.dp.toPx(), p)
+                canvas.nativeCanvas.drawText(centerText, size.width / 2f, size.height / 2f - 1.dp.toPx(), p)
+                canvas.nativeCanvas.drawText(subText, size.width / 2f, size.height / 2f + 13.dp.toPx(), subP)
             }
         }
     }

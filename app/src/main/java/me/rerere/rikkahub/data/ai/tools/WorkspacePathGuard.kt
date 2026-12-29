@@ -45,60 +45,6 @@ object WorkspacePathGuard {
         return null
     }
 
-    private val RESTRICTED_MAGIC_PATH_REGEX = Regex(
-        """(?i)(?:^|/)(?:proc/(?:(?:self|thread-self|\d+)/(?:root|cwd|fd|exe)|(?:root|cwd|fd|exe))(?:/|$)|dev/(?:fd|stdin|stdout|stderr|core)(?:/|$))""",
-    )
-
-    /**
-     * Defense-in-depth check for restricted task shells (not a security boundary by itself;
-     * PRoot hides host `/proc`, `/sys`, and magic `/dev` links). Blocks explicit or relative
-     * references to procfs/devfs magic-link escape paths after POSIX-normalizing each shell word
-     * (collapsing repeated slashes, dropping `.`, resolving `..` with a segment stack); this may
-     * also match a plain URL containing such a path, which is acceptable. The top-level
-     * `/proc/<magic>` alternative catches paths whose magic ancestor was collapsed by `..`.
-     * The lightweight word splitter decodes POSIX quotes/backslash escapes but does not decode
-     * ANSI-C `$'...'` quoting; this guard stays defense-in-depth only.
-     */
-    fun checkRestrictedShellCommand(command: String?): String? {
-        checkShellCommand(command)?.let { return it }
-        if (command.isNullOrBlank()) return null
-        for (word in extractUnquotedShellWords(command)) {
-            val normalized = normalizePathTextForGuard(word)
-            val dotCollapsed = collapseSlashesAndDotsForGuard(word)
-            if (RESTRICTED_MAGIC_PATH_REGEX.containsMatchIn(normalized) ||
-                RESTRICTED_MAGIC_PATH_REGEX.containsMatchIn(dotCollapsed)
-            ) {
-                return "hardline:restricted_proc_magic_link_access ($word is unavailable in the restricted shell)"
-            }
-        }
-        return null
-    }
-
-    private fun normalizePathTextForGuard(text: String): String {
-        val absolute = text.startsWith("/")
-        val segments = ArrayDeque<String>()
-        for (segment in text.split('/')) {
-            when (segment) {
-                "", "." -> continue
-                ".." -> if (segments.isNotEmpty()) segments.removeLast()
-                else -> segments.addLast(segment)
-            }
-        }
-        val joined = segments.joinToString("/")
-        return if (absolute) "/$joined" else joined
-    }
-
-    /**
-     * Preserves the historical fail-closed match for paths that contain a magic-link prefix
-     * followed by later `..` segments (e.g. `/proc/self/cwd/../../files`) even though POSIX
-     * resolution would pop the magic component.
-     */
-    private fun collapseSlashesAndDotsForGuard(text: String): String {
-        var normalized = text.replace(Regex("/{2,}"), "/")
-        normalized = normalized.replace(Regex("/\\.(?=/|$)"), "/")
-        return normalized.replace(Regex("/{2,}"), "/")
-    }
-
     /**
      * Checks a single absolute path after normalizing `.` and `..` segments.
      */

@@ -112,16 +112,12 @@ class Wave2UiHelpersTest {
     }
 
     @Test
-    fun `main tool options include run_js only when workspace or phone daily enabled`() {
-        assertFalse(me.rerere.rikkahub.data.ai.tools.LocalToolOption.JsSkills in
-            CapabilityPackCatalog.mainToolOptions(emptySet()))
-        assertTrue(me.rerere.rikkahub.data.ai.tools.LocalToolOption.JsSkills in
-            CapabilityPackCatalog.mainToolOptions(setOf(CapabilityPack.WORKSPACE)))
-        assertTrue(me.rerere.rikkahub.data.ai.tools.LocalToolOption.JsSkills in
-            CapabilityPackCatalog.mainToolOptions(setOf(CapabilityPack.PHONE_DAILY)))
-        assertFalse(me.rerere.rikkahub.data.ai.tools.LocalToolOption.JsSkills in
-            CapabilityPackCatalog.mainToolOptions(setOf(CapabilityPack.BROWSER_INTERACT)))
-        assertTrue("run_js" in CapabilityPackCatalog.workerToolsForPack(CapabilityPack.WORKSPACE))
+    fun `no capability pack enables the retired JS tool`() {
+        CapabilityPack.entries.forEach { pack ->
+            assertFalse(me.rerere.rikkahub.data.ai.tools.LocalToolOption.LegacyJsSkills in
+                CapabilityPackCatalog.mainToolOptions(setOf(pack)))
+            assertFalse("run_js" in CapabilityPackCatalog.workerToolsForPack(pack))
+        }
     }
 
     // --- SessionKind helpers -------------------------------------------------------------

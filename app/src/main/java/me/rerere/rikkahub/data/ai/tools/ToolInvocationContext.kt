@@ -61,8 +61,13 @@ data class ToolInvocationContext(
     val resolvableToolsProvider: (() -> List<Tool>)? = null,
     /** Live authorization predicate checked before declaring AND before executing any tool. */
     val isToolAuthorized: ((String) -> Boolean)? = null,
+    /** A worker can have a shell without a persistent volume. Recheck after grants/revocations. */
+    val hasPersistentWorkspace: () -> Boolean = if (isTaskSession) FALSE_PREDICATE else TRUE_PREDICATE,
 ) {
     companion object {
+        private val TRUE_PREDICATE: () -> Boolean = { true }
+        private val FALSE_PREDICATE: () -> Boolean = { false }
+
         /** No-knowledge fallback. Factories that depend on context MUST handle this. */
         val EMPTY = ToolInvocationContext()
     }

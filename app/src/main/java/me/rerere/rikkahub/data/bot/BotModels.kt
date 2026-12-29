@@ -7,9 +7,7 @@ import me.rerere.ai.provider.ModelAbility
 import me.rerere.ai.provider.ModelType
 import me.rerere.ai.provider.ProviderSetting
 import me.rerere.rikkahub.data.ai.tools.LocalToolOption
-import me.rerere.rikkahub.data.ai.tools.SCRATCH_SHELL
 import me.rerere.rikkahub.data.datastore.Settings
-import me.rerere.rikkahub.data.files.SkillMetadata
 import kotlin.uuid.Uuid
 
 /**
@@ -26,8 +24,8 @@ val MAIN_BOT_CONVERSATION_ID: Uuid = Uuid.parse("00000000-0000-4000-8000-0000000
 enum class CapabilityPack(val wire: String) {
     /**
      * Persistent PRoot Linux workspace (`/workspace`) with the core developer toolchain.
-     * Without it, an active task may only get the temporary scratch shell (same toolchain,
-     * isolated `/tmp`, no `/workspace` or user storage) when the bound workspace is READY.
+     * Without it, active workers share the same toolchain and `/tmp`
+     * without mounting `/workspace` or `/sdcard` when the bound workspace is READY.
      */
     @SerialName("workspace")
     WORKSPACE("workspace"),
@@ -310,7 +308,6 @@ object CapabilityPackCatalog {
         "search_tools",
         "use_skill",
         "skill_get_content",
-        "run_js",
         "browser_open",
         "browser_current_url",
         "browser_get_text",
@@ -439,7 +436,7 @@ object CapabilityPackCatalog {
         "speech_to_text",
     )
 
-    /** Concrete worker file/shell tools mounted when WORKSPACE is enabled and PRoot is READY. */
+    /** File/shell tools available to active workers when PRoot is READY, with or without data mounts. */
     val WORKSPACE_EXACT_TOOLS: Set<String> = setOf(
         "workspace_read_file",
         "workspace_write_file",
@@ -448,7 +445,6 @@ object CapabilityPackCatalog {
         "workspace_read_folder",
         "workspace_shell",
         "workspace_export_to_downloads",
-        "run_js",
     )
 
     /** Main Bot direct orchestration / scheduling / introspection tools (never mounted in workers). */
@@ -491,15 +487,12 @@ object CapabilityPackCatalog {
      * Canonical worker catalog used by prompts and task_tools introspection. Baseline tools are
      * always mounted with empty packs; other entries are gated by their pack + runtime readiness.
      *
-     * `workspace_scratch_shell` is intentionally NOT listed under WORKSPACE: it is a conditional
-     * task-only fallback (gated by [scratchShellAvailable]) and is advertised separately in
-     * [describeWorkerTools].
+     * An active worker without WORKSPACE uses the same Linux environment without the two data mounts.
      */
     fun workerToolsForPack(pack: CapabilityPack): List<String> = when (pack) {
         CapabilityPack.WORKSPACE -> WORKSPACE_EXACT_TOOLS.sorted()
         CapabilityPack.BROWSER_INTERACT -> BROWSER_INTERACT_TOOLS.sorted()
         CapabilityPack.PHONE_DAILY -> (PHONE_DAILY_EXACT_TOOLS + setOf(
-            "run_js",
             "write_text_file",
             "sdcard_list_files", "sdcard_read_file", "sdcard_write_binary_file",
             "sdcard_delete_file", "sdcard_move_file", "sdcard_copy_file",
@@ -521,9 +514,8 @@ object CapabilityPackCatalog {
     fun describeWorkerTools(packs: Set<CapabilityPack>): String = buildString {
         appendLine("baseline (always mounted, no pack): ${BASELINE_WEB_READ_TOOLS.sorted().joinToString(", ")}")
         appendLine(
-            "conditional task-only shell (not pack-owned; requires an active task, global workspace enabled, " +
-                "bound workspace READY, and no task workspace pack): $SCRATCH_SHELL " +
-                "(temporary isolated /tmp with the full workspace toolchain; no /workspace or user storage)",
+            "Active workers with a READY Linux environment have: ${WORKSPACE_EXACT_TOOLS.sorted().joinToString(", ")}. " +
+                "Without workspace, use shared /tmp and installed packages; /workspace and /sdcard are not mounted. Leave persistent settings unchanged.",
         )
         for (pack in CapabilityPack.entries) {
             val enabled = pack in packs
@@ -546,9 +538,6 @@ object CapabilityPackCatalog {
         add(LocalToolOption.AskUser)
         add(LocalToolOption.CronJobs)
         add(LocalToolOption.Workflows)
-        if (CapabilityPack.WORKSPACE in packs || CapabilityPack.PHONE_DAILY in packs) {
-            add(LocalToolOption.JsSkills)
-        }
         if (CapabilityPack.PHONE_DAILY in packs) add(LocalToolOption.Notification)
     }
 
@@ -557,9 +546,6 @@ object CapabilityPackCatalog {
         // task_ask_clarification so headless tasks never mount a placeholder ask_user tool.
         add(LocalToolOption.TimeInfo)
         add(LocalToolOption.Browser) // Read-only browser tools are baseline; write tools gated by BROWSER_INTERACT
-        // JS skills execute local WebView skill assets and are individually approval-gated;
-        // `run_js` is baseline so bundled JS skills work regardless of capability packs.
-        add(LocalToolOption.JsSkills)
         if (CapabilityPack.PHONE_DAILY in packs) {
             add(LocalToolOption.Files)
             add(LocalToolOption.ExternalStorage)
@@ -605,13 +591,8 @@ object CapabilityPackCatalog {
         // Optional provider tool: mounted by createSearchTools only when opted in.
         if (toolName == "scrape_web") return true
         if (toolName in BASELINE_WEB_READ_TOOLS) return true
-        // Task-only temporary fallback: NOT owned by WORKSPACE. It is only available when the
-        // task does not have WORKSPACE; runtime gating (active task, global WORKSPACE enabled,
-        // bound workspace READY, Main Bot/unscoped denied) is enforced by ChatService via
-        // [scratchShellAvailable]. Keep the legacy `workspace_` prefix exception explicit so
-        // scratch never leaks through the generic workspace prefix rule.
-        if (toolName == SCRATCH_SHELL) return CapabilityPack.WORKSPACE !in effectivePacks
-        if (toolName.startsWith("workspace_")) return CapabilityPack.WORKSPACE in effectivePacks
+        // ChatService separately checks active tasks and runtime readiness for tools without data mounts.
+        if (toolName in WORKSPACE_EXACT_TOOLS) return CapabilityPack.WORKSPACE in effectivePacks
         if (toolName in BROWSER_INTERACT_TOOLS) return CapabilityPack.BROWSER_INTERACT in effectivePacks
         if (toolName in PHONE_DAILY_EXACT_TOOLS || PHONE_DAILY_TOOL_PREFIXES.any(toolName::startsWith)) {
             return CapabilityPack.PHONE_DAILY in effectivePacks
@@ -624,23 +605,10 @@ object CapabilityPackCatalog {
     }
 
     /**
-     * True when the assistant has at least one enabled skill whose frontmatter declares
-     * `compatibility: js`. Used to decide whether the Main Bot should mount `run_js` even
-     * when neither WORKSPACE nor PHONE_DAILY is enabled (workers always get it as baseline).
-     */
-    fun hasEnabledJsSkill(enabledSkills: Set<String>, skills: List<SkillMetadata>): Boolean =
-        skills.any { skill ->
-            skill.name in enabledSkills &&
-                skill.compatibility?.trim().equals("js", ignoreCase = true)
-        }
-
-    /**
      * Determines which capability pack owns a given tool name (for escalation suggestions).
      */
     fun owningPackFor(toolName: String): CapabilityPack? = when {
-        // The scratch shell is a task-only conditional fallback, not a WORKSPACE pack tool.
-        toolName == SCRATCH_SHELL -> null
-        toolName.startsWith("workspace_") -> CapabilityPack.WORKSPACE
+        toolName in WORKSPACE_EXACT_TOOLS -> CapabilityPack.WORKSPACE
         toolName in BROWSER_INTERACT_TOOLS -> CapabilityPack.BROWSER_INTERACT
         toolName in PHONE_DAILY_EXACT_TOOLS || PHONE_DAILY_TOOL_PREFIXES.any(toolName::startsWith) -> CapabilityPack.PHONE_DAILY
         toolName in SCREEN_AUTO_EXACT_TOOLS -> CapabilityPack.SCREEN_AUTO
@@ -694,25 +662,12 @@ object CapabilityPackCatalog {
 
     fun defaultMaxTrips(tier: ModelTier): Int = 0
 
-    /**
-     * Single source of truth for the temporary task scratch shell gate shared by runtime tool
-     * authorization, worker baseline readiness, and TaskToolReadiness introspection.
-     *
-     * The scratch shell is only a task-only fallback: it requires a live active Task Session,
-     * the global WORKSPACE capability enabled (so users can still disable PRoot globally),
-     * a bound workspace whose rootfs is READY, and a task that itself has NOT been granted
-     * WORKSPACE (which would mount the full persistent workspace tools instead). Main Bot,
-     * Scratchpad, Cron LLM registrations, and inactive task rows never satisfy this gate.
-     */
+    /** WORKSPACE controls data mounts. A ready runtime is required in either mode. */
     fun scratchShellAvailable(
         isActiveTask: Boolean,
-        globalEnabledPacks: Set<CapabilityPack>,
         effectiveTaskPacks: Set<CapabilityPack>,
         boundWorkspaceReady: Boolean,
-    ): Boolean = isActiveTask &&
-        CapabilityPack.WORKSPACE in globalEnabledPacks &&
-        CapabilityPack.WORKSPACE !in effectiveTaskPacks &&
-        boundWorkspaceReady
+    ): Boolean = isActiveTask && CapabilityPack.WORKSPACE !in effectiveTaskPacks && boundWorkspaceReady
 
     /**
      * Resolves a semantic [ModelTier] into a configured chat model UUID from [settings].

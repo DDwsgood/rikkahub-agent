@@ -2,7 +2,6 @@ package me.rerere.rikkahub.data.bot
 
 import me.rerere.rikkahub.browser.BrowserToolDefaults
 import me.rerere.rikkahub.data.ai.tools.LocalToolOption
-import me.rerere.rikkahub.data.ai.tools.SCRATCH_SHELL
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
@@ -21,7 +20,6 @@ class CapabilityPackDirectoryConsistencyTest {
     private val toolsByOption: Map<LocalToolOption, List<String>> = mapOf(
         LocalToolOption.TimeInfo to listOf("get_time_info"),
         LocalToolOption.Browser to (BrowserToolDefaults.READ_TOOLS + BrowserToolDefaults.LOOP_CONTROL_TOOLS).toList(),
-        LocalToolOption.JsSkills to listOf("run_js"),
         LocalToolOption.Clipboard to listOf("clipboard_tool"),
         LocalToolOption.Tts to listOf("text_to_speech"),
         LocalToolOption.Battery to listOf("get_battery_status"),
@@ -159,68 +157,18 @@ class CapabilityPackDirectoryConsistencyTest {
     }
 
     @Test
-    fun `scratch shell is a conditional task tool and never owned by WORKSPACE`() {
-        assertEquals("workspace_scratch_shell", SCRATCH_SHELL)
-        assertTrue(CapabilityPackCatalog.isToolAllowedForPacks(SCRATCH_SHELL, emptySet()))
-        assertFalse(
-            "scratch must not be authorized when WORKSPACE is granted",
-            CapabilityPackCatalog.isToolAllowedForPacks(SCRATCH_SHELL, setOf(CapabilityPack.WORKSPACE)),
-        )
-        assertNull(CapabilityPackCatalog.owningPackFor(SCRATCH_SHELL))
-        assertFalse(SCRATCH_SHELL in CapabilityPackCatalog.workerToolsForPack(CapabilityPack.WORKSPACE))
+    fun `active private workers advertise exactly the persistent workspace tools`() {
+        val names = setOf("workspace_read_file", "workspace_write_file", "workspace_edit_file",
+            "workspace_create_folder", "workspace_read_folder", "workspace_shell", "workspace_export_to_downloads")
+        assertEquals(names, CapabilityPackCatalog.WORKSPACE_EXACT_TOOLS)
         val catalog = CapabilityPackCatalog.describeWorkerTools(emptySet())
-        assertTrue(catalog.contains("conditional task-only shell"))
-        assertTrue(catalog.contains(SCRATCH_SHELL))
-    }
-
-    @Test
-    fun `scratchShellAvailable enforces the single runtime gate matrix`() {
-        val globalWorkspace = setOf(CapabilityPack.WORKSPACE)
-        // Positive: active task, global WORKSPACE on, task lacks WORKSPACE, bound workspace READY.
-        assertTrue(
-            CapabilityPackCatalog.scratchShellAvailable(
-                isActiveTask = true,
-                globalEnabledPacks = globalWorkspace,
-                effectiveTaskPacks = emptySet(),
-                boundWorkspaceReady = true,
-            ),
-        )
-        // Inactive rows (Cron LLM registrations, finished tasks) never report scratch.
-        assertFalse(
-            CapabilityPackCatalog.scratchShellAvailable(
-                isActiveTask = false,
-                globalEnabledPacks = globalWorkspace,
-                effectiveTaskPacks = emptySet(),
-                boundWorkspaceReady = true,
-            ),
-        )
-        // Global WORKSPACE off keeps fail-closed even for active tasks.
-        assertFalse(
-            CapabilityPackCatalog.scratchShellAvailable(
-                isActiveTask = true,
-                globalEnabledPacks = emptySet(),
-                effectiveTaskPacks = emptySet(),
-                boundWorkspaceReady = true,
-            ),
-        )
-        // Task granted WORKSPACE uses full workspace tools, not scratch.
-        assertFalse(
-            CapabilityPackCatalog.scratchShellAvailable(
-                isActiveTask = true,
-                globalEnabledPacks = globalWorkspace,
-                effectiveTaskPacks = setOf(CapabilityPack.WORKSPACE),
-                boundWorkspaceReady = true,
-            ),
-        )
-        // Scratch depends on a bound READY workspace.
-        assertFalse(
-            CapabilityPackCatalog.scratchShellAvailable(
-                isActiveTask = true,
-                globalEnabledPacks = globalWorkspace,
-                effectiveTaskPacks = emptySet(),
-                boundWorkspaceReady = false,
-            ),
-        )
+        names.forEach { assertTrue(it, it in catalog) }
+        assertFalse("workspace_scratch_shell" in catalog)
+        assertFalse(CapabilityPackCatalog.isToolAllowedForPacks("workspace_scratch_shell", CapabilityPack.entries.toSet()))
+        assertTrue(CapabilityPackCatalog.scratchShellAvailable(true, emptySet(), true))
+        assertFalse(CapabilityPackCatalog.scratchShellAvailable(false, emptySet(), true))
+        assertFalse(CapabilityPackCatalog.scratchShellAvailable(true, emptySet(), false))
+        assertFalse(CapabilityPackCatalog.scratchShellAvailable(true, setOf(CapabilityPack.WORKSPACE), true))
     }
 
     @Test

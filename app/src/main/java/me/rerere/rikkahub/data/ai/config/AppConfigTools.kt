@@ -109,7 +109,6 @@ private val LOCAL_TOOL_OPTIONS_BY_NAME: Map<String, LocalToolOption> = mapOf(
     "cost_guards" to LocalToolOption.CostGuards,
     "workflows" to LocalToolOption.Workflows,
     "skill_import" to LocalToolOption.SkillImport,
-    "js_skills" to LocalToolOption.JsSkills,
     "system_intents" to LocalToolOption.SystemIntents,
     "browser" to LocalToolOption.Browser,
     "sms_send" to LocalToolOption.SmsSend,

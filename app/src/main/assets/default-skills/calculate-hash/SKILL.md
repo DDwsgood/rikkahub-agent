@@ -1,27 +1,12 @@
 ---
 name: calculate-hash
-description: Calculate the SHA-1 hash of a given text via the WebView's WebCrypto API.
-compatibility: js
+description: Compute a text digest locally with Code Mode.
 auto_load: false
 ---
 
-# Calculate hash
+# Instructions
 
-This skill calculates the hash of a given text.
-
-## Examples
-
-* "Calculate hash of..."
-* "What is the hash of..."
-
-## Instructions
-
-Call the `run_js` tool with the following exact parameters:
-
-- skill_name: `calculate-hash`
-- script: `scripts/index.html`
-- data: A JSON string with the following field
-  - text: the text to calculate hash for
+Use `code_mode` with `new TextEncoder().encode(text)` and `await crypto.subtle.digest(algorithm, bytes)`. Return the bytes as lowercase, two-digit hexadecimal pairs. Preserve whitespace and Unicode exactly. Default to SHA-1 for this skill unless the user specifies a different supported digest. Never send the input to an external service.
 
 ## Attribution
 

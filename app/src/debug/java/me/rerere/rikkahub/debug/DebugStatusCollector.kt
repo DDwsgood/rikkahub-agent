@@ -56,7 +56,7 @@ internal object DebugStatusCollector {
         val workspaces = runCatching { workspaceRepo?.getAll() ?: emptyList() }.getOrElse { emptyList() }
         val workspaceSummaries = workspaces.map { workspace ->
             val rootfsUsable = runCatching {
-                workspaceRepo?.scratchWorkspaceRootfsDir(workspace.id) != null
+                workspaceRepo?.readyRootfsDir(workspace.id) != null
             }.getOrDefault(false)
             val boundCount = runCatching {
                 val uuid = Uuid.parse(workspace.id)

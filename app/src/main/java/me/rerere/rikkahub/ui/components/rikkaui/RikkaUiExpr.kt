@@ -8,12 +8,18 @@ import kotlin.math.acos
 import kotlin.math.asin
 import kotlin.math.atan
 import kotlin.math.atan2
+import kotlin.math.cbrt
 import kotlin.math.ceil
 import kotlin.math.cos
+import kotlin.math.cosh
 import kotlin.math.exp
+import kotlin.math.expm1
 import kotlin.math.floor
+import kotlin.math.hypot
 import kotlin.math.ln
+import kotlin.math.ln1p
 import kotlin.math.log10
+import kotlin.math.log2
 import kotlin.math.max
 import kotlin.math.min
 import kotlin.math.pow
@@ -21,8 +27,10 @@ import kotlin.math.round
 import kotlin.math.roundToInt
 import kotlin.math.sign
 import kotlin.math.sin
+import kotlin.math.sinh
 import kotlin.math.sqrt
 import kotlin.math.tan
+import kotlin.math.tanh
 import kotlin.math.truncate
 
 /**
@@ -756,6 +764,11 @@ internal object RikkaUiExpr {
     // Plot sampling must never execute closures captured in an event handler.
     fun interface PureArrow : SafeCallable
 
+    /** Marker for `<define>` template-forwarded event handlers; only runnable inside active event handlers. */
+    class TemplateActionHandler(private val invoke: (List<Any?>) -> Any?) : SafeCallable {
+        override fun call(args: List<Any?>): Any? = invoke(args)
+    }
+
     data class Alias(val scope: RikkaScope, val expr: RikkaExpr)
 
     class RikkaScope(
@@ -1013,7 +1026,11 @@ internal object RikkaUiExpr {
             val env = EvalEnv(host, actionMode = true, budget = budget)
             try {
                 val res = if (expr is RikkaExpr.Block) evalBlock(expr.body, scope, env) else evalNode(expr, scope, env)
-                if (expr is RikkaExpr.Arrow) (res as? SafeCallable)?.call(listOf(eventValue)) else unwrapReturn(res)
+                if ((expr is RikkaExpr.Arrow || res is TemplateActionHandler) && res is SafeCallable) {
+                    res.call(listOf(eventValue))
+                } else {
+                    unwrapReturn(res)
+                }
             } finally {
                 // A callback stored by a handler must not retain its authority during later renders.
                 env.actionActive = false
@@ -1832,7 +1849,19 @@ internal object RikkaUiExpr {
             "atan2" to SafeCallable { atan2(toDouble(it.getOrNull(0)), toDouble(it.getOrNull(1))) },
             "log" to SafeCallable { ln(toDouble(it.getOrNull(0))) },
             "log10" to SafeCallable { log10(toDouble(it.getOrNull(0))) },
+            "log2" to SafeCallable { log2(toDouble(it.getOrNull(0))) },
+            "log1p" to SafeCallable { ln1p(toDouble(it.getOrNull(0))) },
             "exp" to SafeCallable { exp(toDouble(it.getOrNull(0))) },
+            "expm1" to SafeCallable { expm1(toDouble(it.getOrNull(0))) },
+            "cbrt" to SafeCallable { cbrt(toDouble(it.getOrNull(0))) },
+            "sinh" to SafeCallable { sinh(toDouble(it.getOrNull(0))) },
+            "cosh" to SafeCallable { cosh(toDouble(it.getOrNull(0))) },
+            "tanh" to SafeCallable { tanh(toDouble(it.getOrNull(0))) },
+            "hypot" to SafeCallable { args ->
+                var acc = 0.0
+                for (a in args) acc = hypot(acc, toDouble(a))
+                acc
+            },
             "min" to SafeCallable { args ->
                 if (args.isEmpty()) Double.POSITIVE_INFINITY
                 else args.minOf { toDouble(it) }
@@ -1953,6 +1982,20 @@ internal object RikkaUiExpr {
                 val b = toDouble(args.getOrNull(1))
                 val t = toDouble(args.getOrNull(2))
                 a + (b - a) * t
+            },
+            "inRange" to SafeCallable { args ->
+                val v = toDouble(args.getOrNull(0))
+                val pair = args.getOrNull(1) as? List<*>
+                if (!v.isFinite() || pair == null || pair.size < 2) return@SafeCallable false
+                val a = toDouble(pair[0])
+                val b = toDouble(pair[1])
+                if (!a.isFinite() || !b.isFinite()) return@SafeCallable false
+                val lo = min(a, b)
+                val hi = max(a, b)
+                val bnd = normalizeIntervalBounds(args.getOrNull(2))
+                val okLo = if (bnd.leftOpen) v > lo else v >= lo
+                val okHi = if (bnd.rightOpen) v < hi else v <= hi
+                okLo && okHi
             },
             "range" to SafeCallable { args ->
                 val start: Int

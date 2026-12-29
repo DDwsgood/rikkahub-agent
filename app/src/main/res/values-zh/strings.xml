@@ -2151,7 +2151,6 @@ mDNS 地址：使用 .local 主机名，同一网络中的其他设备可通过�
   <string name="tool_display_skill_get_content">读取技能内容</string>
   <string name="tool_display_skill_install_from_url">从网址安装技能</string>
   <string name="tool_display_skill_install_from_text">从文本安装技能</string>
-  <string name="tool_display_run_js">运行 JS 技能</string>
   <string name="tool_display_eval_javascript">运行 JavaScript</string>
   <string name="tool_display_clipboard_tool">剪贴板</string>
   <string name="tool_display_text_to_speech">文字转语音</string>
@@ -2877,7 +2876,7 @@ mDNS 地址：使用 .local 主机名，同一网络中的其他设备可通过�
   <string name="setting_bot_profile_models_compaction_desc">管理主力 / 轻量 / 深度三档模型与长对话自动整理阈值</string>
   <string name="setting_cap_pack_workspace_title">Workspace 沙箱工作区</string>
   <string name="setting_cap_pack_workspace_desc">持久化 PRoot Linux 工作区（/workspace）、文件读写，以及完整的 Python / Node / Shell 工具链（bash、git、rg、fd、jq、curl、ssh、zip、uv 等）</string>
-  <string name="setting_cap_pack_workspace_scratch_hint">关闭后，所有任务都无法使用持久工作区或临时 shell。开启后，如果绑定的工作区已就绪，未获工作区授权的任务可使用临时 shell。它无法访问 /workspace 和 /sdcard，但可读写 /usr、/bin 等共享系统工具目录。</string>
+  <string name="setting_cap_pack_workspace_scratch_hint">Linux 就绪后，各任务共用同一套 shell、已安装的软件包和 /tmp。未授权时不挂载 /workspace 和 /sdcard，其他已启用的挂载仍可用。通过提示词要求任务不修改持久系统配置。重启应用或执行 clean_tmp 会清空 /tmp。</string>
   <string name="setting_cap_pack_browser_title">浏览器深度交互</string>
   <string name="setting_cap_pack_browser_desc">共享登录态 WebView 点击、输入、表单提交、页面 JS 执行与视口控制（只读浏览已在基线常驻）</string>
   <string name="setting_cap_pack_phone_title">手机日常与本地工具</string>

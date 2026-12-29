@@ -168,7 +168,7 @@ fun ChainOfThoughtScope.ChatMessageToolStep(
     val isPending = tool.isPending
     val isDenied = tool.approvalState is ToolApprovalState.Denied
     val images = tool.output.filterIsInstance<UIMessagePart.Image>()
-    // Text parts nested in tool.output (e.g. run_js's webview payload) that carry
+    // Text parts nested in tool.output that carry
     // rikkahub.webview metadata never reach the top-level Text rendering branch in
     // ChatMessage.kt, since tool output is always folded into this step. Surface them
     // here so skill webview cards (virtual-piano, interactive-map, text-spinner, …) render.

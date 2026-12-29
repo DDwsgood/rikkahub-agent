@@ -625,7 +625,7 @@ class TaskCoreWave14RegressionTest {
             withTimeout(2_000L) { stopEntered.await() }
 
             // Unified cancellation order: generation is stopped and awaited BEFORE the worker
-            // is cancelled/finalized or the scratch shell is cleaned up. While the stop hook is
+            // is cancelled/finalized. While the stop hook is
             // still blocked, the row must not yet be marked terminal and no SUCCEEDED outcome
             // may have been emitted.
             assertEquals(TaskSessionStatus.AWAITING_APPROVAL, harness.taskRepo.getById(taskId)?.status)
@@ -857,9 +857,7 @@ class TaskCoreWave14RegressionTest {
                 )
             )
             val stopCalls = Collections.synchronizedList(mutableListOf<Uuid>())
-            val closeCalls = Collections.synchronizedList(mutableListOf<Uuid>())
             engine.stopGenerationForTest = { stopCalls += it }
-            engine.closeScratchShellForTest = { id, _, _ -> closeCalls += id }
 
             assertTrue(withTimeout(3_000L) { engine.cancelTask(taskId) })
             assertEquals(
@@ -867,7 +865,6 @@ class TaskCoreWave14RegressionTest {
                 listOf(taskId),
                 stopCalls,
             )
-            assertEquals("cancellation must still retire the scratch shell", listOf(taskId), closeCalls)
             assertEquals(TaskSessionStatus.CANCELLED, harness.taskRepo.getById(taskId)?.status)
             assertEquals(AgentRunStatus.cancelled.name, harness.runRepo.getById(runId)?.status)
         } finally {
@@ -929,7 +926,6 @@ class TaskCoreWave14RegressionTest {
 
             val stopCalls = Collections.synchronizedList(mutableListOf<Uuid>())
             engine.stopGenerationForTest = { stopCalls += it }
-            engine.closeScratchShellForTest = { _, _, _ -> }
             assertFalse(
                 "a row already closed by startup recovery must not be overwritten as CANCELLED",
                 engine.cancelTask(taskId),
@@ -969,7 +965,6 @@ class TaskCoreWave14RegressionTest {
             )
             val stopCalls = Collections.synchronizedList(mutableListOf<Uuid>())
             engine.stopGenerationForTest = { stopCalls += it }
-            engine.closeScratchShellForTest = { _, _, _ -> }
 
             assertTrue(withTimeout(3_000L) { engine.cancelTask(queuedId) })
             assertTrue(withTimeout(3_000L) { engine.cancelTask(awaitingUserId) })
@@ -1002,7 +997,6 @@ class TaskCoreWave14RegressionTest {
             )
             val stopCalls = Collections.synchronizedList(mutableListOf<Uuid>())
             engine.stopGenerationForTest = { stopCalls += it }
-            engine.closeScratchShellForTest = { _, _, _ -> }
             TaskExecutionRegistry.registerWorkflowCanceller { it == taskId }
             try {
                 assertTrue(withTimeout(3_000L) { engine.cancelTask(taskId) })
@@ -1034,7 +1028,6 @@ class TaskCoreWave14RegressionTest {
                 )
             )
             engine.stopGenerationForTest = {}
-            engine.closeScratchShellForTest = { _, _, _ -> }
             engine.parentEventEnqueuerForTest = {}
             assertTrue(withTimeout(3_000L) { engine.cancelTask(taskId) })
             assertEquals(TaskSessionStatus.CANCELLED, harness.taskRepo.getById(taskId)?.status)
@@ -1082,7 +1075,6 @@ class TaskCoreWave14RegressionTest {
             val engine = harness.newEngine()
             val stopCalls = Collections.synchronizedList(mutableListOf<Uuid>())
             engine.stopGenerationForTest = { stopCalls += it }
-            engine.closeScratchShellForTest = { _, _, _ -> }
             engine.registerExternalSession(harness.taskRepo.getById(taskId)!!)
             TaskExecutionRegistry.registerCronCanceller { it == taskId }
             try {
@@ -1103,7 +1095,7 @@ class TaskCoreWave14RegressionTest {
     }
 
     @Test
-    fun `cancelTask passes timed-out worker as deferred scratch cleanup dependency`() = runBlocking {
+    fun `cancelTask finalizes even when a worker exceeds the join timeout`() = runBlocking {
         val harness = Harness()
         val parentId = Uuid.random()
         val releaseStuckWorker = CompletableDeferred<Unit>()
@@ -1120,23 +1112,12 @@ class TaskCoreWave14RegressionTest {
                 }
                 null
             }
-            val closedCalls = Collections.synchronizedList(mutableListOf<Pair<String?, List<Job>>>())
-            engine.closeScratchShellForTest = { _, token, waitJobs ->
-                closedCalls += token to waitJobs
-            }
-
             assertEquals(SteerTaskOutcome.Steered, engine.steerTaskDetailed(taskId, "stuck"))
             withTimeout(2_000L) { started.await() }
 
             val cancelResult = withTimeout(6_000L) { engine.cancelTask(taskId) }
             assertTrue(cancelResult)
             assertEquals(TaskSessionStatus.CANCELLED, harness.taskRepo.getById(taskId)?.status)
-            val (token, waitJobs) = closedCalls.single()
-            assertTrue("cleanup must remain owner-scoped", !token.isNullOrBlank())
-            assertTrue(
-                "timed-out worker must be handed to ChatService as a deferred-cleanup dependency",
-                waitJobs.any { !it.isCompleted },
-            )
             assertFalse(engine.isTaskActive(taskId))
         } finally {
             releaseStuckWorker.complete(Unit)

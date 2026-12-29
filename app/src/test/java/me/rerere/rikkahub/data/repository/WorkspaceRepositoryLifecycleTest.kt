@@ -14,6 +14,11 @@ import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withTimeout
+import kotlinx.serialization.json.buildJsonObject
+import kotlinx.serialization.json.put
+import me.rerere.ai.ui.UIMessagePart
+import me.rerere.rikkahub.data.ai.tools.createWorkspaceTools
+import me.rerere.rikkahub.data.bot.CapabilityPackCatalog
 import me.rerere.rikkahub.data.datastore.SettingsStore
 import me.rerere.rikkahub.data.db.dao.WorkspaceDAO
 import me.rerere.rikkahub.data.db.entity.WorkspaceEntity
@@ -527,100 +532,85 @@ class WorkspaceRepositoryLifecycleTest {
     }
 
     @Test
-    fun `scratch restricted command reuses READY workspace rootfs without workspace or host mounts`() = runBlocking {
+    fun `cached worker tools switch data mounts on grants while sharing packages and tmp`() = runBlocking {
         val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
-        val baseDir = tempFolder.newFolder("ws_scratch_base")
         val entity = WorkspaceEntity(
-            id = "ws-scratch",
-            name = "ScratchRootfsSource",
-            root = "wsscratch",
-            createdAt = 1L,
-            updatedAt = 1L,
+            id = "worker", name = "Worker", root = "worker", createdAt = 1L, updatedAt = 1L,
             shellStatus = WorkspaceShellStatus.READY.name,
+            sdcardMode = WorkspaceSdcardMode.READ_WRITE.name,
         )
-        val dao = FakeWorkspaceDao(listOf(entity))
-        val captured = AtomicReference<WorkspaceShellContext?>()
+        val upload = tempFolder.newFolder()
+        val sdcard = tempFolder.newFolder()
+        sdcard.resolve("test").writeText("phone data")
+        val base = tempFolder.newFolder()
         val manager = WorkspaceManager(
-            baseDir = baseDir,
+            base, sdcardDir = sdcard,
+            bindMounts = listOf(WorkspaceBindMount(upload, "/upload")),
             shellRunner = object : WorkspaceShellRunner {
                 override fun execute(context: WorkspaceShellContext): WorkspaceCommandResult = error("unused")
                 override fun start(context: WorkspaceShellContext): Process {
-                    captured.set(context)
-                    return ProcessBuilder("sh", "-c", "printf scratch-ok").start()
+                    assertFalse(context.mountWorkspace)
+                    assertTrue(context.sharedWorker)
+                    assertNull(context.guestTempDirOverride)
+                    assertFalse(context.skipRootfsPatch)
+                    assertEquals(base.resolve("worker/linux"), context.linuxDir)
+                    assertTrue(context.linuxDir.resolve("usr/local/lib/pkg").isFile)
+                    assertEquals(listOf("/upload"), context.bindMounts.map { it.target })
+                    assertEquals(base.resolve("worker/tmp/guest/project"), context.workingDir)
+                    return ProcessBuilder("sh", "-c", context.command).directory(context.workingDir).start()
                 }
             },
         )
         manager.ensureWorkspace(entity.root)
-        val linuxDir = manager.linuxDir(entity.root)
-        File(linuxDir, "bin").mkdirs()
-        File(linuxDir, "bin/sh").writeText("#!/bin/sh\n")
-        val repo = WorkspaceRepository(
-            dao = dao,
-            manager = manager,
-            rootfsInstaller = RootfsInstaller(manager),
-            settingsStore = newSettingsStore(scope),
-        )
-        val guestTemp = tempFolder.newFolder("scratch_guest_tmp")
-        val prootTemp = tempFolder.newFolder("scratch_proot_tmp")
-        val denyDir = tempFolder.newFolder("scratch_deny")
-        val bindMounts = listOf(
-            WorkspaceBindMount(source = denyDir, target = "/workspace"),
-            WorkspaceBindMount(source = tempFolder.newFolder("scratch_root"), target = "/root"),
-            WorkspaceBindMount(source = tempFolder.newFolder("scratch_var"), target = "/var"),
-        )
-        try {
-            assertEquals(
-                linuxDir.canonicalPath,
-                repo.scratchWorkspaceRootfsDir(entity.id)?.canonicalPath,
-            )
-            val rootfsSentinel = File(linuxDir, "etc/sentinel").apply {
-                parentFile?.mkdirs()
-                writeText("unchanged")
+        for (file in listOf("bin/sh", "usr/bin/node", "usr/bin/uv", "usr/bin/fd", "usr/local/lib/pkg")) {
+            manager.linuxDir(entity.root).resolve(file).apply {
+                parentFile!!.mkdirs()
+                writeText(file)
+                setExecutable(true)
             }
-            val result = repo.executeRestrictedCommand(
-                id = entity.id,
-                command = "echo ok",
-                guestTempDir = guestTemp,
-                prootTempDir = prootTemp,
-                bindMounts = bindMounts,
-                timeoutMillis = 5_000L,
-                shellCompatibilityMode = true,
-            )
-            assertEquals(0, result.exitCode)
-            assertTrue(result.stdout.contains("scratch-ok"))
-            val ctx = captured.get()
-            assertNotNull("restricted runner must receive a shell context", ctx)
-            assertEquals(entity.root, ctx!!.root)
-            assertEquals(linuxDir.canonicalPath, ctx.linuxDir.canonicalPath)
-            assertFalse("scratch must not mount /workspace files", ctx.mountWorkspace)
-            assertEquals(guestTemp.canonicalPath, ctx.guestTempDirOverride?.canonicalPath)
-            assertEquals(guestTemp.canonicalPath, ctx.filesDir.canonicalPath)
-            assertEquals(guestTemp.canonicalPath, ctx.workingDir.canonicalPath)
-            assertEquals(prootTemp.canonicalPath, ctx.tempDir.canonicalPath)
-            assertEquals(bindMounts, ctx.bindMounts)
-            assertTrue(ctx.shellCompatibilityMode)
-            assertTrue("restricted commands must not patch shared rootfs", ctx.skipRootfsPatch)
-            assertTrue("restricted /tmp bind must not dereference rootfs symlinks", ctx.noDerefGuestTempBind)
-            assertTrue("workspace rootfs must remain intact", manager.hasRootfs(entity.root))
-            assertEquals("unchanged", rootfsSentinel.readText())
-
-            // Removing the usable rootfs makes both source lookup and execution fail closed.
-            File(linuxDir, "bin/sh").delete()
-            assertNull(repo.scratchWorkspaceRootfsDir(entity.id))
-            captured.set(null)
-            val failClosed = repo.executeRestrictedCommand(
-                id = entity.id,
-                command = "echo should-not-run",
-                guestTempDir = guestTemp,
-                prootTempDir = prootTemp,
-                bindMounts = bindMounts,
-                timeoutMillis = 5_000L,
-                shellCompatibilityMode = true,
-            )
-            assertEquals(127, failClosed.exitCode)
-            assertTrue(failClosed.stderr.contains("not installed"))
-            assertNull("fake runner must not be invoked when rootfs is unusable", captured.get())
+        }
+        val repo = WorkspaceRepository(
+            dao = FakeWorkspaceDao(listOf(entity)), manager = manager,
+            rootfsInstaller = RootfsInstaller(manager), settingsStore = newSettingsStore(scope),
+        )
+        var granted = false
+        try {
+            val tools = createWorkspaceTools(entity.id, repo, "persistent") { granted }.associateBy { it.name }
+            assertEquals(CapabilityPackCatalog.WORKSPACE_EXACT_TOOLS, tools.keys)
+            for (tool in createWorkspaceTools(entity.id, repo)) {
+                assertEquals(tool.parameters(), tools.getValue(tool.name).parameters())
+                assertEquals(tool.description, tools.getValue(tool.name).description)
+            }
+            suspend fun call(name: String, vararg args: Pair<String, String>): String {
+                val input = buildJsonObject { args.forEach { (key, value) -> put(key, value) } }
+                return (tools.getValue("workspace_$name").execute(input).single() as UIMessagePart.Text).text
+            }
+            val file = "path" to "/tmp/project/input"
+            call("create_folder", "path" to "/tmp/project")
+            call("write_file", file, "text" to "original")
+            call("edit_file", file, "old_text" to "original", "new_text" to "edited")
+            assertTrue(call("read_folder", "path" to "/tmp/project").contains("input"))
+            assertTrue(call("shell", "cwd" to "project", "command" to "cat input > output; cat output").contains("edited"))
+            assertTrue(call("read_file", "path" to "/tmp/project/output").contains("edited"))
+            val otherWorker = createWorkspaceTools(entity.id, repo) { false }.first { it.name == "workspace_read_file" }
+            val otherRead = otherWorker.execute(buildJsonObject { put("path", "/tmp/project/output") })
+            assertTrue((otherRead.single() as UIMessagePart.Text).text.contains("edited"))
+            assertTrue(call("shell", "cwd" to "project", "command" to "printf '/workspace /sdcard'").contains("/workspace /sdcard"))
+            assertTrue(runCatching { call("read_file", "path" to "/tmp/../sdcard/test") }.isFailure)
+            assertTrue(call("shell", "command" to "true", "cwd" to "project", "background" to "true").contains("\"background\":true"))
+            val persistent = "path" to "/workspace/data"
+            assertTrue(runCatching { call("write_file", persistent, "text" to "blocked") }.isFailure)
+            granted = true
+            assertTrue(call("read_file", file).contains("edited"))
+            assertTrue(call("read_file", "path" to "/sdcard/test").contains("phone data"))
+            call("write_file", persistent, "text" to "persistent")
+            assertTrue(call("read_file", persistent).contains("persistent"))
+            granted = false
+            assertTrue(runCatching { call("read_file", persistent) }.isFailure)
+            assertTrue(runCatching { call("read_folder", "path" to "/sdcard") }.isFailure)
+            assertTrue(call("read_file", file).contains("edited"))
         } finally {
+            manager.killAllBackground(entity.root)
             scope.cancel()
         }
     }

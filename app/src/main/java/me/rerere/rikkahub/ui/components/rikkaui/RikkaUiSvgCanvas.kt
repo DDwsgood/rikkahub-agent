@@ -3,6 +3,7 @@ package me.rerere.rikkahub.ui.components.rikkaui
 import android.graphics.Paint
 import android.graphics.Typeface
 import androidx.compose.foundation.Canvas
+import androidx.compose.foundation.gestures.detectDragGestures
 import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
@@ -216,11 +217,13 @@ internal data class SvgHitRegion(
     val bounds: Rect,
     val matrix: SvgAffine,
     val inverse: SvgAffine,
-    val onClick: () -> Unit,
+    val onClick: () -> Unit = {},
+    val hasClick: Boolean = true,
+    val onDrag: ((Map<String, Any>) -> Unit)? = null,
 ) {
     val rect: Rect get() = matrix.mapRect(bounds)
 
-    constructor(rect: Rect, onClick: () -> Unit) : this(rect, SvgAffine.Identity, SvgAffine.Identity, onClick)
+    constructor(rect: Rect, onClick: () -> Unit) : this(rect, SvgAffine.Identity, SvgAffine.Identity, onClick, true, null)
 
     fun contains(point: Offset): Boolean = bounds.contains(inverse.map(point))
 }
@@ -323,6 +326,7 @@ internal fun RikkaSvgCanvas(
     palette: SvgPalette,
     animate: Boolean = false,
     isDragging: Boolean = false,
+    onDraggingChange: (Boolean) -> Unit = {},
     unclosedStreaming: Boolean = false,
     modifier: Modifier = Modifier,
 ) {
@@ -347,7 +351,7 @@ internal fun RikkaSvgCanvas(
         rikkaAnimatedValue(target, true, ::interpolateSvg)
     } else null
 
-    // Collect <defs> gradients + interactive click targets; rebuild only on state/clock/theme changes.
+    // Collect <defs> gradients + interactive click/drag targets; rebuild only on state/clock/theme changes.
     val defs = remember(node, surface, scope, tick, clockTick, palette) {
         collectSvgGradients(node.children, surface, scope, palette)
     }
@@ -356,11 +360,17 @@ internal fun RikkaSvgCanvas(
             collectSvgHitRegions(node.children, surface, scope, out)
         }
     }
+    val rootClickExpr = (node.attrs.firstOrNull { it.name == "on:click" || it.name == "onClick" }?.value as? RikkaAttrValue.ExprVal)?.expr
+    val rootDragExpr = (node.attrs.firstOrNull { it.name == "on:drag" || it.name == "onDrag" }?.value as? RikkaAttrValue.ExprVal)?.expr
     val latestHitRegions = rememberUpdatedState(hitRegions)
     val latestViewport = rememberUpdatedState(SvgViewport(vbX, vbY, vbW, vbH))
+    val latestOnDragging = rememberUpdatedState(onDraggingChange)
 
-    val tapMod = if (hitRegions.isNotEmpty()) {
-        Modifier.pointerInput(Unit) {
+    val hasClicks = rootClickExpr != null || hitRegions.any { it.hasClick }
+    val hasDrags = rootDragExpr != null || hitRegions.any { it.onDrag != null }
+
+    val tapMod = if (hasClicks) {
+        Modifier.pointerInput(rootClickExpr, surface, scope) {
             detectTapGestures { tap ->
                 val viewport = latestViewport.value
                 val point = svgPointFromTap(
@@ -373,13 +383,86 @@ internal fun RikkaSvgCanvas(
                     canvasWidth = size.width.toFloat(),
                     canvasHeight = size.height.toFloat(),
                 )
+                var handled = false
                 for (region in latestHitRegions.value.asReversed()) {
+                    if (!region.hasClick) continue
                     if (region.contains(point)) {
                         region.onClick()
+                        handled = true
                         break
                     }
                 }
+                if (!handled && rootClickExpr != null) {
+                    surface.runHandler(rootClickExpr, scope)
+                }
             }
+        }
+    } else Modifier
+
+    val dragMod = if (hasDrags) {
+        Modifier.pointerInput(rootDragExpr, surface, scope) {
+            var activeHandler: ((Map<String, Any>) -> Unit)? = null
+            var startPt = Offset.Zero
+            var lastPt = Offset.Zero
+            fun toSvg(offset: Offset): Offset {
+                val viewport = latestViewport.value
+                val pt = svgPointFromTap(
+                    tapX = offset.x,
+                    tapY = offset.y,
+                    viewBoxX = viewport.x,
+                    viewBoxY = viewport.y,
+                    viewBoxWidth = viewport.width,
+                    viewBoxHeight = viewport.height,
+                    canvasWidth = size.width.toFloat(),
+                    canvasHeight = size.height.toFloat(),
+                )
+                return Offset(
+                    pt.x.coerceIn(viewport.x, viewport.x + viewport.width),
+                    pt.y.coerceIn(viewport.y, viewport.y + viewport.height),
+                )
+            }
+            fun payload(pt: Offset, phase: String): Map<String, Any> = mapOf(
+                "x" to kotlin.math.round(pt.x.toDouble() * 1000.0) / 1000.0,
+                "y" to kotlin.math.round(pt.y.toDouble() * 1000.0) / 1000.0,
+                "dx" to kotlin.math.round((pt.x - lastPt.x).toDouble() * 1000.0) / 1000.0,
+                "dy" to kotlin.math.round((pt.y - lastPt.y).toDouble() * 1000.0) / 1000.0,
+                "startX" to kotlin.math.round(startPt.x.toDouble() * 1000.0) / 1000.0,
+                "startY" to kotlin.math.round(startPt.y.toDouble() * 1000.0) / 1000.0,
+                "phase" to phase,
+            )
+            detectDragGestures(
+                onDragStart = { startOffset ->
+                    val pt = toSvg(startOffset)
+                    startPt = pt
+                    lastPt = pt
+                    val matched = latestHitRegions.value.asReversed().firstOrNull { it.onDrag != null && it.contains(pt) }?.onDrag
+                    activeHandler = matched ?: rootDragExpr?.let { expr ->
+                        { p -> surface.runHandler(expr, scope, p) }
+                    }
+                    if (activeHandler != null) {
+                        latestOnDragging.value(true)
+                        activeHandler?.invoke(payload(pt, "start"))
+                    }
+                },
+                onDrag = { change, _ ->
+                    val h = activeHandler ?: return@detectDragGestures
+                    change.consume()
+                    val pt = toSvg(change.position)
+                    val p = payload(pt, "move")
+                    lastPt = pt
+                    h(p)
+                },
+                onDragEnd = {
+                    activeHandler?.invoke(payload(lastPt, "end"))
+                    activeHandler = null
+                    latestOnDragging.value(false)
+                },
+                onDragCancel = {
+                    activeHandler?.invoke(payload(lastPt, "end"))
+                    activeHandler = null
+                    latestOnDragging.value(false)
+                },
+            )
         }
     } else Modifier
 
@@ -388,7 +471,8 @@ internal fun RikkaSvgCanvas(
             modifier = Modifier
                 .fillMaxWidth()
                 .aspectRatio(aspect)
-                .then(tapMod),
+                .then(tapMod)
+                .then(dragMod),
         ) {
             val sx = size.width / vbW
             val sy = size.height / vbH
@@ -594,16 +678,18 @@ private class SvgHitCollector(
         val fullMatrix = baseMatrix * localTransform
         val clickAttr = node.attrs.firstOrNull { it.name == "on:click" || it.name == "onClick" }?.value
             as? RikkaAttrValue.ExprVal
+        val dragAttr = node.attrs.firstOrNull { it.name == "on:drag" || it.name == "onDrag" }?.value
+            as? RikkaAttrValue.ExprVal
+        val clickCb: (() -> Unit)? = clickAttr?.let { attr -> { surface.runHandler(attr.expr, elementScope) } }
+        val dragCb: ((Map<String, Any>) -> Unit)? = dragAttr?.let { attr -> { p -> surface.runHandler(attr.expr, elementScope, p) } }
         return when (node.name) {
             "g", "a" -> {
-                val childSink = if (clickAttr != null) mutableListOf<SvgHitRegion>() else sink
+                val childSink = if (clickCb != null || dragCb != null) mutableListOf<SvgHitRegion>() else sink
                 val localUnion = collectNodes(node.children, elementScope, fullMatrix, style, childSink)
-                if (clickAttr != null) {
+                if (clickCb != null || dragCb != null) {
                     if (localUnion != null) {
                         fullMatrix.inverse()?.let { inverse ->
-                            sink.add(SvgHitRegion(localUnion, fullMatrix, inverse) {
-                                surface.runHandler(clickAttr.expr, elementScope)
-                            })
+                            sink.add(SvgHitRegion(localUnion, fullMatrix, inverse, clickCb ?: {}, clickCb != null, dragCb))
                         }
                     }
                     sink.addAll(childSink)
@@ -615,11 +701,9 @@ private class SvgHitCollector(
                 if (localBounds == null) {
                     null
                 } else {
-                    if (clickAttr != null) {
+                    if (clickCb != null || dragCb != null) {
                         fullMatrix.inverse()?.let { inverse ->
-                            sink.add(SvgHitRegion(localBounds, fullMatrix, inverse) {
-                                surface.runHandler(clickAttr.expr, elementScope)
-                            })
+                            sink.add(SvgHitRegion(localBounds, fullMatrix, inverse, clickCb ?: {}, clickCb != null, dragCb))
                         }
                     }
                     localTransform.mapRect(localBounds)

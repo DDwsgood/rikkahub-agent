@@ -57,46 +57,4 @@ class WorkspacePathGuardTest {
         assertNull(WorkspacePathGuard.checkShellCommand("cat /data/data/com.termux/files/home/.bashrc"))
         assertNull(WorkspacePathGuard.checkShellCommand("python3 -c 'print(1+1)'"))
     }
-
-    @Test
-    fun `restricted shell guard blocks explicit and relative proc dev magic link paths`() {
-        assertNotNull(WorkspacePathGuard.checkRestrictedShellCommand("cat /proc/self/root/data/data/excp.rikkahub/shared_prefs/a.xml"))
-        assertNotNull(WorkspacePathGuard.checkRestrictedShellCommand("cd /proc/self/root && cat etc/hosts"))
-        assertNotNull(WorkspacePathGuard.checkRestrictedShellCommand("ls /proc/self/cwd/../../files"))
-        assertNotNull(WorkspacePathGuard.checkRestrictedShellCommand("cat /proc/123/root/data/x"))
-        assertNotNull(WorkspacePathGuard.checkRestrictedShellCommand("cat /proc/thread-self/root/x"))
-        assertNotNull(WorkspacePathGuard.checkRestrictedShellCommand("cat /dev/fd/3"))
-        assertNotNull(WorkspacePathGuard.checkRestrictedShellCommand("cat /dev/stdin"))
-        assertNotNull(WorkspacePathGuard.checkRestrictedShellCommand("cat proc/self/root/x"))
-        assertNotNull(WorkspacePathGuard.checkRestrictedShellCommand("cat dev/fd/1"))
-        // Still delegates app-private store protection and permits normal scratch commands.
-        assertNotNull(WorkspacePathGuard.checkRestrictedShellCommand("sqlite3 /data/data/excp.rikkahub/databases/rikkahub.db .tables"))
-        assertNull(WorkspacePathGuard.checkRestrictedShellCommand("python3 -c 'print(1+1)' && cat /tmp/out.txt"))
-        assertNull(WorkspacePathGuard.checkRestrictedShellCommand("echo /dev/null"))
-    }
-
-    @Test
-    fun `restricted shell guard normalizes repeated slashes and dot segments before matching`() {
-        assertNotNull(WorkspacePathGuard.checkRestrictedShellCommand("cat /proc//self/root/x"))
-        assertNotNull(WorkspacePathGuard.checkRestrictedShellCommand("cat /proc/./self/root/x"))
-        assertNotNull(WorkspacePathGuard.checkRestrictedShellCommand("cat //proc//./self//cwd/x"))
-        assertNotNull(WorkspacePathGuard.checkRestrictedShellCommand("cat /proc/./self/fd/3"))
-        assertNotNull(WorkspacePathGuard.checkRestrictedShellCommand("cat /dev//fd/3"))
-        assertNotNull(WorkspacePathGuard.checkRestrictedShellCommand("cat /dev/./stdin"))
-        assertNotNull(WorkspacePathGuard.checkRestrictedShellCommand("cat proc/./self/root/x"))
-        assertNull(WorkspacePathGuard.checkRestrictedShellCommand("cat /proc/uptime"))
-        assertNull(WorkspacePathGuard.checkRestrictedShellCommand("curl -s https://example.test/v1/health"))
-    }
-
-    @Test
-    fun `restricted shell guard normalizes dot-dot segments with a POSIX stack before matching`() {
-        assertNotNull(WorkspacePathGuard.checkRestrictedShellCommand("cat /proc/self/../self/root/x"))
-        assertNotNull(WorkspacePathGuard.checkRestrictedShellCommand("cat /proc/self/fd/../fd/3"))
-        assertNotNull(WorkspacePathGuard.checkRestrictedShellCommand("cat /proc/thread-self/../root"))
-        assertNotNull(WorkspacePathGuard.checkRestrictedShellCommand("cat /proc//thread-self//../root"))
-        assertNotNull(WorkspacePathGuard.checkRestrictedShellCommand("cat /dev/fd/../fd/1"))
-        assertNotNull(WorkspacePathGuard.checkRestrictedShellCommand("cat /proc/self/./../self/root/x"))
-        assertNull(WorkspacePathGuard.checkRestrictedShellCommand("cat /proc/uptime"))
-        assertNull(WorkspacePathGuard.checkRestrictedShellCommand("cat /dev/null"))
-    }
 }

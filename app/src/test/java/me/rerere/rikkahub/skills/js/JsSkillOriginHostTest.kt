@@ -20,28 +20,28 @@ class JsSkillOriginHostTest {
     @Test
     fun `deterministic for the same skill directory name`() {
         assertEquals(
-            JsSkillRunner.skillOriginHost("qr-code"),
-            JsSkillRunner.skillOriginHost("qr-code"),
+            skillOriginHost("qr-code"),
+            skillOriginHost("qr-code"),
         )
     }
 
     @Test
     fun `distinct hosts for distinct skill names`() {
         assertNotEquals(
-            JsSkillRunner.skillOriginHost("qr-code"),
-            JsSkillRunner.skillOriginHost("mood-tracker"),
+            skillOriginHost("qr-code"),
+            skillOriginHost("mood-tracker"),
         )
     }
 
     @Test
     fun `names that sanitize to the same slug still get distinct hosts`() {
         assertNotEquals(
-            JsSkillRunner.skillOriginHost("My Skill"),
-            JsSkillRunner.skillOriginHost("my-skill"),
+            skillOriginHost("My Skill"),
+            skillOriginHost("my-skill"),
         )
         assertNotEquals(
-            JsSkillRunner.skillOriginHost("My Skill"),
-            JsSkillRunner.skillOriginHost("my_skill"),
+            skillOriginHost("My Skill"),
+            skillOriginHost("my_skill"),
         )
     }
 
@@ -56,7 +56,7 @@ class JsSkillOriginHostTest {
             "..%2f..%2fescape",
             "UPPER_case.skill",
         )) {
-            val l = label(JsSkillRunner.skillOriginHost(name))
+            val l = label(skillOriginHost(name))
             assertTrue("label not DNS-safe for '$name': $l", hostLabel.matches(l))
             assertTrue("label too long for '$name': $l", l.length <= 63)
         }
@@ -64,8 +64,8 @@ class JsSkillOriginHostTest {
 
     @Test
     fun `fully non-ascii name falls back to skill prefix but stays distinct by hash`() {
-        val a = JsSkillRunner.skillOriginHost("日本語")
-        val b = JsSkillRunner.skillOriginHost("中文技能")
+        val a = skillOriginHost("日本語")
+        val b = skillOriginHost("中文技能")
         assertTrue(label(a).startsWith("skill-"))
         assertNotEquals(a, b)
     }

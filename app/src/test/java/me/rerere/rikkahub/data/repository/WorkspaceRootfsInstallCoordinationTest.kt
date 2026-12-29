@@ -99,6 +99,7 @@ class WorkspaceRootfsInstallCoordinationTest {
             }
             entry("bin/", '5', ByteArray(0))
             entry("bin/sh", '0', "#!/bin/sh\necho ok\n".toByteArray())
+            entry("etc/", '5', ByteArray(0))
             if (includeAptGet) {
                 entry("usr/", '5', ByteArray(0))
                 entry("usr/bin/", '5', ByteArray(0))

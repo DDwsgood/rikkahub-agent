@@ -41,7 +41,7 @@
   ]);
   const DECLARATION_TAGS = new Set(['state', 'derive', 'define', 'style', 'query', 'timer']);
   const CATALOG_COMPONENTS = new Set([
-    'Slider', 'Segmented', 'Button', 'Stepper', 'Toggle',
+    'Slider', 'DiscreteSlider', 'ContinuousSlider', 'Segmented', 'Button', 'Stepper', 'Toggle',
     'MetricRow', 'Callout', 'Progress', 'SearchImage', 'SourceList',
     'Collapsible', 'Tabs', 'Tab', 'TextInput', 'Steps', 'Step', 'Flashcard', 'Quiz',
   ]);

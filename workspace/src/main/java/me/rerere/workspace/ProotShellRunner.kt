@@ -59,14 +59,14 @@ class ProotShellRunner(
         mountWorkspace && context.mountWorkspace
 
     /**
-     * Restricted scratch/isolated launches (no `/workspace` mount or skip shared rootfs patch)
+     * Explicitly isolated launches (distinct from trusted workers sharing the installed system)
      * hide host `/proc`, `/sys`, and `/dev` completely and require task-private shadow mounts
      * supplied by the caller. PRoot is not a chroot, so exposing host procfs would allow
      * `/proc/self/root`, `/proc/self/cwd`, `/proc/<pid>/fd`, and `/dev/fd` magic links to reach the
      * host filesystem and bypass every deny/private bind.
      */
     private fun isRestricted(context: WorkspaceShellContext): Boolean =
-        !effectiveMountWorkspace(context) || context.skipRootfsPatch
+        !mountWorkspace || (!context.mountWorkspace && !context.sharedWorker) || context.skipRootfsPatch
 
     private fun guestBaseDir(context: WorkspaceShellContext): String =
         if (effectiveMountWorkspace(context)) WORKSPACE_DIR else WorkspaceTempDirs.GUEST_MOUNT_PATH
@@ -480,7 +480,10 @@ class ProotShellRunner(
         command += shellSpec
         command += listOf(
             // 命令通过位置参数传入, 避免任何转义; eval "$2" 对命令文本只求值一次, 等价于 sh/bash -c "$cmd"
-            "cd -- \"\$1\" && eval \"\$2\"",
+            // Login shells can replace the PATH passed to env. Keep user-installed pip
+            // entry points reachable in both environments without overriding system tools.
+            "case :\"\$PATH\": in *:/root/.local/bin:*) ;; *) export PATH=\"\$PATH:/root/.local/bin\" ;; esac\n" +
+                "cd -- \"\$1\" && eval \"\$2\"",
             "rikkahub",
             context.prootCwd(),
             context.command,
@@ -595,7 +598,7 @@ class ProotShellRunner(
             if (mount.required || restricted || mount.source.exists()) {
                 // PRoot accepts only path strings for -b, so the validated FD-relative source path
                 // is re-resolved by PRoot at exec time. The residual validation-to-exec window is
-                // constrained by callers serializing commands (TaskScratchShell command mutex) and
+                // constrained by callers serializing isolated commands and
                 // by --kill-on-exit above preventing prior guest processes from swapping sources.
                 val sourceForBind = if (restricted) {
                     mount.source.toPath().toAbsolutePath().normalize().toString()

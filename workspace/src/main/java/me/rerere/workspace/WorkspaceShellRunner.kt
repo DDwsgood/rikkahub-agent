@@ -69,7 +69,21 @@ data class WorkspaceShellContext(
      * (the task layout base) as the allowed source root.
      */
     val allowedSourceRoot: File? = null,
-)
+    /** Explicitly share the ordinary rootfs, kernel mounts and /tmp, omitting worker data mounts. */
+    val sharedWorker: Boolean = false,
+) {
+    init {
+        if (sharedWorker) {
+            require(!mountWorkspace && !skipRootfsPatch && guestTempDirOverride == null)
+            require(bindMounts.none { it.isWorkerDataMount() })
+        }
+    }
+}
+
+internal fun WorkspaceBindMount.isWorkerDataMount(): Boolean {
+    val path = File(target.removeSuffix("!")).toPath().normalize().toString()
+    return path == "/workspace" || path.startsWith("/workspace/") || path == "/sdcard" || path.startsWith("/sdcard/")
+}
 
 class HostShellRunner : WorkspaceShellRunner {
     override fun execute(context: WorkspaceShellContext): WorkspaceCommandResult {

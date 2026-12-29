@@ -2,7 +2,7 @@ package me.rerere.workspace
 
 /**
  * Single source of truth for the core developer toolchain installed into the persistent
- * workspace rootfs and provided by the task scratch shell (which reuses that rootfs).
+ * workspace rootfs and copied into private worker environments.
  *
  * Keeping probe names and Alpine/Debian package mappings here prevents the workspace
  * installer, probe checks, and scratch shell contract from drifting apart.
@@ -10,8 +10,11 @@ package me.rerere.workspace
 object CoreToolchainSpec {
     /** Binaries probed after install (and verified with `command -v` inside PRoot). */
     val PROBE_BINARIES: List<String> = listOf(
-        "sh", "bash", "rg", "fd", "jq", "git", "ssh", "curl", "zip", "node", "python3", "uv",
+        "sh", "bash", "rg", "fd", "jq", "git", "ssh", "curl", "zip", "node", "npm", "python3", "pip3", "python", "pip", "uv",
     )
+
+    /** Some distributions provide only versioned command names. Never replace an existing one. */
+    val COMMAND_ALIASES = mapOf("python" to "python3", "pip" to "pip3")
 
     /** Binaries installed best-effort / manually rather than failing the auto install step. */
     val MANUAL_ONLY_BINARIES: List<String> = listOf("uv")
@@ -26,7 +29,9 @@ object CoreToolchainSpec {
         "curl" to "curl",
         "zip" to "zip",
         "node" to "nodejs",
+        "npm" to "npm",
         "python3" to "python3",
+        "pip3" to "py3-pip",
     )
 
     private val DEBIAN_PACKAGE_BY_BINARY: Map<String, String> = linkedMapOf(
@@ -39,7 +44,9 @@ object CoreToolchainSpec {
         "curl" to "curl",
         "zip" to "zip",
         "node" to "nodejs",
+        "npm" to "npm",
         "python3" to "python3",
+        "pip3" to "python3-pip",
     )
 
     /** Package list for missing Alpine binaries, always including CA certificates. */

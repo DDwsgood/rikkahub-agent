@@ -1,25 +1,12 @@
 ---
 name: interactive-map
-description: Show an interactive Google Maps embed for a location. Returns a webview URL the chat surface can render.
-compatibility: js
+description: Open an interactive map for a place or address.
 auto_load: false
 ---
 
-# Interactive map
+# Instructions
 
-## Examples
-
-- "Show [a place] on interactive map"
-- "Find [a place] on interactive map"
-
-## Instructions
-
-Call the `run_js` tool with the following exact parameters:
-
-- skill_name: `interactive-map`
-- script: `scripts/index.html`
-- data: A JSON string with the following field
-  - location: The location to show on the map.
+Use `show_location_on_map` when granted. Otherwise use `code_mode` to URL-encode the location with `encodeURIComponent` and return a clickable `https://www.google.com/maps/search/?api=1&query=` link with that encoded query appended. Do not query the user's current location unless requested.
 
 ## Attribution
 

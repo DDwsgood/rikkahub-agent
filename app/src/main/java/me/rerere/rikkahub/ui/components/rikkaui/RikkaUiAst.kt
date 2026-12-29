@@ -148,7 +148,7 @@ internal object RikkaUiTags {
     val DECLARATION_TAGS = setOf("state", "derive", "define", "style", "query", "timer")
 
     val CATALOG_COMPONENTS = setOf(
-        "Slider", "Segmented", "Button", "Stepper", "Toggle",
+        "Slider", "DiscreteSlider", "ContinuousSlider", "Segmented", "Button", "Stepper", "Toggle",
         "MetricRow", "Callout", "Progress", "SearchImage", "SourceList",
         "Collapsible", "Tabs", "Tab", "TextInput", "Steps", "Step", "Flashcard", "Quiz",
     )

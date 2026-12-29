@@ -132,6 +132,7 @@
       this.persistedScopes = new Map();
       this.loadedPersistKeys = new Map();
       this.handlerScope = null;
+      this.activeHandlerDepth = 0;
       const initSnap = opts.initialSnapshot || {};
       this.initialMemorySnapshot = new Map(Object.keys(initSnap).map((k) => [k, initSnap[k]]));
 
@@ -591,6 +592,25 @@
       return null;
     }
 
+    warnRuntime(message) {
+      if (!message) return;
+      if (!this.warnings.includes(message) && this.warnings.length < 40) {
+        this.warnings.push(message);
+      }
+    }
+
+    makeTemplateHandler(expr, callerScope) {
+      const self = this;
+      const fn = Expr.makeCallable((args) => {
+        if (self.activeHandlerDepth <= 0) return null;
+        const ev = args && args.length > 0 ? args[0] : null;
+        self.runHandler(expr, callerScope, ev, self.currentOrigin, self.currentCardExport);
+        return null;
+      }, 'templateHandler');
+      fn.__rikkaTemplateHandler = true;
+      return fn;
+    }
+
     runHandler(expr, scope = this.rootScope, eventValue = null, origin = 'USER_GESTURE', exportPng = null) {
       const prevOrigin = this.currentOrigin;
       const previousScope = this.handlerScope;
@@ -598,6 +618,7 @@
       this.handlerScope = scope;
       this.currentCardExport = exportPng || null;
       this.currentOrigin = origin;
+      this.activeHandlerDepth++;
       try {
         if (expr.t === 'Arrow') {
           Expr.runAction(expr, scope, this.host, eventValue);
@@ -605,11 +626,12 @@
           const local = scope.child();
           local.declare('$value', eventValue);
           local.declare('$event', { value: eventValue });
-          Expr.runAction(expr, local, this.host);
+          Expr.runAction(expr, local, this.host, eventValue);
         }
       } catch (_) {
         this.evalErrorCount++;
       } finally {
+        this.activeHandlerDepth--;
         this.currentOrigin = prevOrigin;
         this.handlerScope = previousScope;
         this.currentCardExport = previousExport;
@@ -770,7 +792,25 @@
               });
             }
             for (const attr of node.attrs) {
-              if (attr.name !== '...' && !attr.name.includes(':')) {
+              if (attr.name === '...') continue;
+              if (attr.name.startsWith('bind:')) {
+                const propName = attr.name.slice(5);
+                if (propName) {
+                  const val = this.surface.evalAttr(attr.value, scope);
+                  const alias = (attr.value.k === 'expr' && (attr.value.expr.t === 'Ident' || attr.value.expr.t === 'Member'))
+                    ? { scope, expr: attr.value.expr }
+                    : null;
+                  inner.declare(propName, val, alias);
+                }
+              } else if (attr.name.startsWith('on:')) {
+                const ev = attr.name.slice(3);
+                if (ev && attr.value.k === 'expr') {
+                  const camel = 'on' + ev.charAt(0).toUpperCase() + ev.slice(1);
+                  inner.declare(camel, this.surface.makeTemplateHandler(attr.value.expr, scope));
+                }
+              } else if (/^on[A-Z]/.test(attr.name) && attr.value.k === 'expr') {
+                inner.declare(attr.name, this.surface.makeTemplateHandler(attr.value.expr, scope));
+              } else if (!attr.name.includes(':')) {
                 inner.declare(attr.name, this.surface.evalAttr(attr.value, scope));
               }
             }

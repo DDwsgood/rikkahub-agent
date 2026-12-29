@@ -427,7 +427,6 @@ class TaskSessionEngine internal constructor(
     internal var stopGenerationForTest: (suspend (Uuid) -> Unit)? = null
     /** Optional boolean-returning stop seam for cancellation-timeout tests (false = timed out). */
     internal var stopGenerationResultForTest: (suspend (Uuid) -> Boolean)? = null
-    internal var closeScratchShellForTest: (suspend (Uuid, String?, List<Job>) -> Unit)? = null
     internal var parentEventEnqueuerForTest: ((TaskParentEventEnqueueRequest) -> Unit)? = null
 
     private val activeJobs = ConcurrentHashMap<Uuid, ActiveTaskTurn>()
@@ -1435,7 +1434,7 @@ class TaskSessionEngine internal constructor(
         // P1-11: Enforce the exact same atomic concurrency cap on resumeTask as on initial dispatch.
         return dispatchMutex.withLock {
             // Serialise resume against cancelTask: an in-flight cancellation finishes stopping
-            // generation, joining its worker and cleaning the scratch shell before a resume can
+            // generation and joining its worker before a resume can
             // claim the task. Without this, a late stop from the old turn could kill the new one.
             taskLifecycleMutexFor(taskConversationId).withLock {
                 val latestSession = runCatching { taskSessionRepo.getById(taskConversationId) }.getOrNull()
@@ -1678,8 +1677,7 @@ class TaskSessionEngine internal constructor(
                 }
 
                 // 1. Unified cancellation order: stop and await the independent ChatService
-                // generation FIRST, while the worker remains alive (so it cannot close the
-                // scratch shell yet) and cancelRequested blocks any success finalization.
+                // generation first, while cancelRequested blocks success finalization.
                 // Restart awaiting/queued sessions and externally-driven runs have no live
                 // engine job but can still own pending tools/generation, so stop them too.
                 val shouldStopGeneration =
@@ -1698,22 +1696,19 @@ class TaskSessionEngine internal constructor(
                             Log.w(
                                 ENGINE_TAG,
                                 "Generation stop not confirmed within ${TASK_GENERATION_STOP_TIMEOUT_MS}ms " +
-                                    "for task $taskConversationId; scratch cleanup will be deferred",
+                                    "for task $taskConversationId",
                             )
                         }
                     }
                 }
 
                 // 2. Wake/cancel any escalation waiters, then cancel and join the engine worker.
-                // Its own cancellation/finally paths also stop generation before closing the
-                // scratch shell; the join is bounded so a stuck worker cannot hang cancellation.
+                // Bound the join so a stuck worker cannot hang cancellation.
                 escalationCoordinator.cancelAllForTask(taskConversationId, "cancelled")
-                var workerExited = !hasLiveEngineJob
                 if (hasLiveEngineJob && job != null) {
                     job.cancel(CancellationException("Task cancelled"))
                     val joined = withTimeoutOrNull(TASK_JOB_JOIN_TIMEOUT_MS) { job.join() }
-                    workerExited = joined != null && job.isCompleted
-                    if (!workerExited) {
+                    if (joined == null || !job.isCompleted) {
                         logSafe {
                             Log.w(
                                 ENGINE_TAG,
@@ -1768,23 +1763,6 @@ class TaskSessionEngine internal constructor(
                         releaseTaskHeadlessToken(taskConversationId)
                         ConversationSystemAddendum.clear(taskConversationId)
                         TaskExecutionRegistry.unregisterTaskLimits(taskConversationId)
-                    }
-                    // 4. Detach the scratch shell now so a resume gets a fresh one, but let
-                    // ChatService defer actual deletion until generation jobs and any timed-out
-                    // worker have really exited (never delete dirs under a live command/export).
-                    val waitForJobs = if (!workerExited && job != null) listOf(job) else emptyList()
-                    val closeHook = closeScratchShellForTest
-                    if (closeHook != null) {
-                        runCatching { closeHook(taskConversationId, turnToken, waitForJobs) }
-                            .onFailure { logSafe { Log.w(ENGINE_TAG, "scratch shell test cleanup failed for $taskConversationId", it) } }
-                    } else if (taskTurnExecutorForTest == null) {
-                        runCatching {
-                            chatService.closeTaskScratchShell(
-                                id = taskConversationId,
-                                expectedTurnOwnerToken = turnToken,
-                                waitForJobs = waitForJobs,
-                            )
-                        }.onFailure { logSafe { Log.w(ENGINE_TAG, "scratch shell cleanup failed during cancel for $taskConversationId", it) } }
                     }
                 }
                 signalTaskStateChanged(taskConversationId)
@@ -2116,22 +2094,7 @@ class TaskSessionEngine internal constructor(
             settled = true
         } finally {
             chatService.removeConversationReference(convId)
-            withContext(NonCancellable) {
-                // Never close/delete the scratch shell while a generation/job could still be
-                // executing tools or exporting artifacts from it. Normal completion already
-                // waited for generation+approvals idle; cancellation/exceptions force a bounded
-                // owner-scoped stop here before cleanup. ChatService detaches the shell now and
-                // defers deletion if any generation job is still active after a stop timeout.
-                if (!settled) stopGeneration()
-                runCatching {
-                    chatService.closeTaskScratchShell(
-                        id = convId,
-                        expectedTurnOwnerToken = turnToken,
-                    )
-                }.onFailure { err ->
-                    logSafe { Log.w(ENGINE_TAG, "closeTaskScratchShell failed for task $convId", err) }
-                }
-            }
+            if (!settled) withContext(NonCancellable) { stopGeneration() }
         }
     }
 
@@ -2318,8 +2281,7 @@ class TaskSessionEngine internal constructor(
         } catch (ce: CancellationException) {
             withContext(NonCancellable) {
                 // Stop and await the independent ChatService generation BEFORE marking
-                // CANCELLED and before runTaskTurn.finally closes the scratch shell, so no
-                // tool/artifact export is interrupted by shell deletion and no generation keeps
+                // CANCELLED so no generation keeps
                 // writing messages after the task row becomes terminal.
                 stopGeneration()
                 // cancelTask and the owning completion callback clear pending escalations.

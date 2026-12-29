@@ -89,6 +89,7 @@ fun CodeHighlightText(
     softWrap: Boolean = true,
     maxLines: Int = Int.MAX_VALUE,
     minLines: Int = 1,
+    onTextLayout: ((androidx.compose.ui.text.TextLayoutResult) -> Unit)? = null,
 ) {
     val highlighter = LocalCodeHighlighter.current
     fun highlight() = buildAnnotatedString {
@@ -129,5 +130,6 @@ fun CodeHighlightText(
         softWrap = softWrap,
         maxLines = maxLines,
         minLines = minLines,
+        onTextLayout = onTextLayout ?: {},
     )
 }

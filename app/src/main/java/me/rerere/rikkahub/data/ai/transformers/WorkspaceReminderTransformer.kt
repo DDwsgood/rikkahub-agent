@@ -26,11 +26,13 @@ import java.nio.file.Paths
  */
 class WorkspaceReminderTransformer(
     private val workspaceRepository: WorkspaceRepository,
+    private val canReadWorkspace: () -> Boolean = { true },
 ) : InputMessageTransformer {
     override suspend fun transform(
         ctx: TransformerContext,
         messages: List<UIMessage>,
     ): List<UIMessage> {
+        if (!canReadWorkspace()) return messages
         val workspaceId = ctx.assistant.workspaceId?.toString()
         val workspace = workspaceId?.let { workspaceRepository.getById(it) }
         // 仅在未解析到绑定的 workspace 时才需要查询是否存在其它 workspace (短路避免多余查询)

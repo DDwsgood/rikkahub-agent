@@ -27,13 +27,13 @@ class BotPromptsTest {
         assertTrue(base1.contains("<artifact id=\"art_xxx\" />"))
         assertTrue(base1.contains("You own all visual & interactive `rikka-ui` presentation"))
         assertTrue(base1.contains("expose_to_parent"))
-        assertTrue(base1.contains("workspace_scratch_shell"))
+        assertTrue(base1.contains("workspace_shell"))
         assertTrue(base1.contains("full workspace toolchain"))
-        assertTrue(base1.contains("temporary shell"))
-        assertTrue(base1.contains("task-private"))
-        assertTrue(base1.contains("must not modify"))
-        assertTrue(base1.contains("/proc"))
-        assertTrue(base1.contains("/dev/fd"))
+        assertTrue(base1.contains("same file tools"))
+        assertTrue(base1.contains("share the full"))
+        assertTrue(base1.contains("persistent settings"))
+        assertTrue(base1.contains("global packages"))
+        assertTrue(base1.contains("are not mounted"))
         assertFalse(base1.contains("minimal Alpine", ignoreCase = true))
         assertFalse(base1.contains("fresh Alpine", ignoreCase = true))
         assertFalse(base1.contains("title is forwarded", ignoreCase = true))
@@ -114,12 +114,12 @@ class BotPromptsTest {
                 assertFalse(prompt.contains("Rikkahub Bot"))
                 assertTrue(prompt.contains("<user_request_verbatim>"))
                 assertTrue(prompt.contains("/tmp"))
-                assertTrue(prompt.contains("workspace_scratch_shell"))
+                assertTrue(prompt.contains("workspace_shell"))
                 assertTrue(prompt.contains("full workspace toolchain"))
-                assertTrue(prompt.contains("task-private"))
-                assertTrue(prompt.contains("do not modify"))
-                assertTrue(prompt.contains("/proc"))
-                assertTrue(prompt.contains("/dev/fd"))
+                assertTrue(prompt.contains("shared"))
+                assertTrue(prompt.contains("persistent settings"))
+                assertTrue(prompt.contains("global packages"))
+                assertTrue(prompt.contains("are not mounted"))
                 assertTrue(prompt.contains("python3"))
                 assertTrue(prompt.contains("If your tools include workspace file/shell tools"))
                 assertFalse(prompt.contains("fresh Alpine", ignoreCase = true))
@@ -180,7 +180,7 @@ class BotPromptsTest {
         assertFalse(cronBriefOnly.contains("baseline_tool_names:"))
 
         // A persisted workspaceCwd must not be advertised to a task without the WORKSPACE pack
-        // (scratch shell always starts in isolated /tmp).
+        // (worker without workspace starts in shared /tmp).
         val scratchWithoutWorkspace = BotPrompts.buildTaskWorkerDynamicContext(
             taskBrief = "Scratch task",
             grantedPacks = emptySet(),

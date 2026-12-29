@@ -122,8 +122,8 @@ data class TaskToolReadiness(
     val workspaceReady: Boolean = false,
     val mcpToolCount: Int = 0,
     /**
-     * True only when the task-only temporary scratch shell is actually available right now:
-     * active Task Session, global WORKSPACE enabled, bound workspace READY, and the task itself
+     * True only when the worker shell without data mounts is actually available right now:
+     * active Task Session, bound workspace READY, and the task itself
      * lacks WORKSPACE. Distinct from [workspaceReady].
      */
     val scratchShellAvailable: Boolean = false,
@@ -180,16 +180,12 @@ fun taskWorkerLifecycleTools(
     taskArtifactRepo: TaskArtifactRepository,
     taskConversationId: Uuid,
     taskWorkspaceId: Uuid? = null,
-    scratchTmpExporter: (suspend (rootfsPath: String, out: java.io.OutputStream) -> Unit)? = null,
-    activeScratchShellProvider: (() -> Boolean)? = null,
 ): List<Tool> = listOf(
     taskRegisterArtifactTool(
         engine = engine,
         taskArtifactRepo = taskArtifactRepo,
         taskConversationId = taskConversationId,
         taskWorkspaceId = taskWorkspaceId,
-        scratchTmpExporter = scratchTmpExporter,
-        activeScratchShellProvider = activeScratchShellProvider,
     ),
     taskFailTool(engine, taskConversationId),
     taskAskClarificationTool(engine, taskConversationId),
@@ -1065,9 +1061,7 @@ fun taskRegisterArtifactTool(
     appCacheDirOverride: java.io.File? = null,
     primaryStorageRootOverride: java.io.File? = null,
     rootfsExporter: (suspend (workspaceId: String, rootfsPath: String, out: java.io.OutputStream) -> Unit)? = null,
-    scratchTmpExporter: (suspend (rootfsPath: String, out: java.io.OutputStream) -> Unit)? = null,
     globalPacksProvider: (() -> Set<CapabilityPack>)? = null,
-    activeScratchShellProvider: (() -> Boolean)? = null,
 ): Tool = Tool(
     name = "task_register_artifact",
     description = "Register a deliverable or factual-evidence artifact (file, image, video, url, or text) so the user " +
@@ -1078,9 +1072,8 @@ fun taskRegisterArtifactTool(
         "evidence logs) as `type = \"text\"` (with `mime_type = \"text/markdown\"`, passing inline `content` or " +
         "a `/tmp/*.md` path) — NEVER as `type = \"file\"`. Reserve `type = \"file\"` for source code, HTML pages, " +
         "data exports (CSV/JSON/XLSX), binary deliverables (PDF/DOCX/archives), or persistent workspace files. " +
-        "Files written under `/tmp` resolve against the active shell: the temporary scratch shell's isolated `/tmp` " +
-        "while it is active, otherwise the bound workspace rootfs `/tmp`. Scratch `/tmp` files are NOT migrated when " +
-        "the `workspace` pack is granted later — register them with this tool before the turn ends. " +
+        "The bound Linux environment shares `/tmp` across tasks and workspace grants. Register deliverables " +
+        "before app restart or `clean_tmp` removes temporary files. " +
         "NEVER set `expose_to_parent = true` on binary files (convert binary data such as Excel/PDF to readable text " +
         "in `/tmp` using tools like openpyxl/python3 first).",
     parameters = {
@@ -1206,8 +1199,6 @@ fun taskRegisterArtifactTool(
             appCacheDirOverride = appCacheDirOverride,
             primaryStorageRootOverride = primaryStorageRootOverride,
             rootfsExporter = rootfsExporter,
-            scratchTmpExporter = scratchTmpExporter,
-            scratchTmpActive = activeScratchShellProvider?.invoke(),
         )
         if (staging.rejectedReasons.isNotEmpty() || staging.staged.isEmpty()) {
             return@Tool toolError(
@@ -1377,7 +1368,7 @@ fun taskRequestCapabilityTool(
     taskConversationId: Uuid,
 ): Tool = Tool(
     name = "task_request_capability",
-    description = "Request an additional capability pack when required work falls outside your granted packs. Suspends while waiting for approval; once approved, new tools activate on your next step. Scratch shell /tmp files are NOT migrated when workspace is granted — register them with task_register_artifact before requesting workspace or before the turn ends.",
+    description = "Request an additional capability pack when required work falls outside your granted packs. Suspends while waiting for approval; once approved, new tools activate on your next step. Files in /tmp stay available after a workspace grant.",
     parameters = {
         InputSchema.Obj(
             properties = buildJsonObject {
@@ -1432,9 +1423,7 @@ fun taskRequestCapabilityTool(
                     if (resolution.approved) {
                         if (pack == CapabilityPack.WORKSPACE) {
                             "Capability pack '${pack.wire}' is now active and its tools are available on your next " +
-                                "step. Files still in the temporary scratch shell's /tmp are NOT migrated to " +
-                                "/workspace — register them with task_register_artifact before the turn ends; the " +
-                                "scratch shell is no longer mounted while workspace tools are active."
+                                "step. The same /tmp files remain available."
                         } else {
                             "Capability pack '${pack.wire}' is now active and its tools are available on your next step."
                         }
@@ -1723,14 +1712,6 @@ internal suspend fun stageAndSanitizeArtifactsStrict(
     primaryStorageRootOverride: java.io.File? = null,
     workspaceExporter: (suspend (workspaceId: String, relPath: String, out: java.io.OutputStream) -> Unit)? = null,
     rootfsExporter: (suspend (workspaceId: String, rootfsPath: String, out: java.io.OutputStream) -> Unit)? = null,
-    scratchTmpExporter: (suspend (rootfsPath: String, out: java.io.OutputStream) -> Unit)? = null,
-    /**
-     * Explicit live signal that a scratch shell instance is active for this task. When null,
-     * legacy behavior is preserved: `/tmp/...` prefers scratch only without workspace access.
-     * When a scratch shell is active, `/tmp/...` prefers scratch even after a dynamic WORKSPACE
-     * grant, falling back to the bound workspace rootfs `/tmp` when needed.
-     */
-    scratchTmpActive: Boolean? = null,
 ): ArtifactStagingResult {
     if (artifacts.isEmpty()) return ArtifactStagingResult(emptyList())
     val koin = runCatching { org.koin.java.KoinJavaComponent.getKoin() }.getOrNull()
@@ -1846,10 +1827,7 @@ internal suspend fun stageAndSanitizeArtifactsStrict(
                 }
 
                 // Case 1: PRoot `/workspace/...` requires WORKSPACE pack + bound taskWorkspaceId.
-                // `/tmp/...` resolves against the active shell: prefer the task's isolated
-                // `workspace_scratch_shell` exporter whenever a scratch shell is active (even
-                // after a dynamic WORKSPACE grant), with a safe fallback to the bound workspace
-                // rootfs `/tmp`; when no scratch shell is active it uses workspace `/tmp`.
+                // Both modes use the same guest /tmp, including across grant changes.
                 val normalizedRootfs = runCatching {
                     me.rerere.rikkahub.data.files.WorkspacePublicExport.normalizeRootfsPath(rawPath)
                 }.getOrNull()
@@ -1862,18 +1840,12 @@ internal suspend fun stageAndSanitizeArtifactsStrict(
                         rejected += "${artifact.title}: app_files_dir_unavailable"
                         continue
                     }
-                    val preferScratchTmp = isTmpRootfs && scratchTmpExporter != null &&
-                        (scratchTmpActive ?: !hasWorkspaceAccess)
                     if (isWorkspaceRootfs && !hasWorkspaceAccess) {
                         rejected += "${artifact.title}: workspace_pack_not_authorized"
                         continue
                     }
-                    if (isTmpRootfs && !preferScratchTmp && !hasWorkspaceAccess) {
-                        rejected += "${artifact.title}: workspace_pack_not_authorized"
-                        continue
-                    }
                     val boundWsId = taskWorkspaceId?.toString()
-                    if (isWorkspaceRootfs && boundWsId.isNullOrBlank()) {
+                    if (boundWsId.isNullOrBlank()) {
                         rejected += "${artifact.title}: task_has_no_bound_workspace"
                         continue
                     }
@@ -1897,65 +1869,15 @@ internal suspend fun stageAndSanitizeArtifactsStrict(
                             stagedFile.takeIf { it.exists() && it.isFile && it.length() > 0L }?.canonicalPath
                         }.getOrNull()
                     }
-                    var exported: String? = null
-                    if (isWorkspaceRootfs) {
-                        exported = when {
-                            rootfsExporter != null -> tryExport { out ->
-                                rootfsExporter(boundWsId!!, normalizedRootfs, out)
-                            }
-                            workspaceExporter != null -> tryExport { out ->
-                                workspaceExporter(boundWsId!!, relPath, out)
-                            }
-                            workspaceRepo != null -> tryExport { out ->
-                                workspaceRepo.exportRootfsFile(
-                                    id = boundWsId!!,
-                                    path = normalizedRootfs,
-                                    outputStream = out,
-                                )
-                            }
-                            else -> null
+                    val exported = when {
+                        rootfsExporter != null -> tryExport { out -> rootfsExporter(boundWsId, normalizedRootfs, out) }
+                        isWorkspaceRootfs && workspaceExporter != null -> tryExport { out ->
+                            workspaceExporter(boundWsId, relPath, out)
                         }
-                    } else if (isTmpRootfs) {
-                        if (preferScratchTmp) {
-                            val scratchExported = tryExport { out ->
-                                scratchTmpExporter!!.invoke(normalizedRootfs, out)
-                            }
-                            exported = scratchExported ?: if (hasWorkspaceAccess && !boundWsId.isNullOrBlank()) {
-                                when {
-                                    rootfsExporter != null -> tryExport { out ->
-                                        rootfsExporter(boundWsId!!, normalizedRootfs, out)
-                                    }
-                                    workspaceRepo != null -> tryExport { out ->
-                                        workspaceRepo.exportRootfsFile(
-                                            id = boundWsId!!,
-                                            path = normalizedRootfs,
-                                            outputStream = out,
-                                        )
-                                    }
-                                    else -> null
-                                }
-                            } else {
-                                null
-                            }
-                        } else if (hasWorkspaceAccess) {
-                            if (boundWsId.isNullOrBlank()) {
-                                rejected += "${artifact.title}: task_has_no_bound_workspace"
-                                continue
-                            }
-                            exported = when {
-                                rootfsExporter != null -> tryExport { out ->
-                                    rootfsExporter(boundWsId, normalizedRootfs, out)
-                                }
-                                workspaceRepo != null -> tryExport { out ->
-                                    workspaceRepo.exportRootfsFile(
-                                        id = boundWsId,
-                                        path = normalizedRootfs,
-                                        outputStream = out,
-                                    )
-                                }
-                                else -> null
-                            }
+                        workspaceRepo != null -> tryExport { out ->
+                            workspaceRepo.exportRootfsFile(boundWsId, normalizedRootfs, out)
                         }
+                        else -> null
                     }
                     if (exported != null) {
                         staged += resolveExposedReadableText(
@@ -1967,8 +1889,7 @@ internal suspend fun stageAndSanitizeArtifactsStrict(
                         )
                     } else {
                         runCatching { stagedFile.delete() }
-                        val errKey = if (preferScratchTmp) "scratch_tmp_export_failed" else "workspace_export_failed"
-                        rejected += "${artifact.title}: $errKey($normalizedRootfs)"
+                        rejected += "${artifact.title}: workspace_export_failed($normalizedRootfs)"
                     }
                     continue
                 }

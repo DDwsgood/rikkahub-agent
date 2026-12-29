@@ -1,18 +1,12 @@
 ---
 name: text-spinner
-description: Render a 3D-spinning text label inside a webview. Returns a relative webview URL the chat surface can embed.
-compatibility: js
+description: Create an interactive HTML page displaying a spinning text label.
 auto_load: false
 ---
 
 # Instructions
 
-You MUST use the `run_js` tool with the following exact parameters:
-
-- skill_name: `text-spinner`
-- script: `scripts/index.html`
-- data: A JSON string with the following fields:
-  - label: The text string to spin on my head.
+Read [the HTML template](assets/webview.html) using `use_skill` with `path: "assets/webview.html"`. In the template, replace the default `3D LABEL` string literal with the user's label encoded as a JSON string, escaping `<` as `\u003c`. Preserve `textContent`. Write the page as `/tmp/spinner.html` using `workspace_write_file` and register it as a file artifact with `task_register_artifact`.
 
 ## Attribution
 

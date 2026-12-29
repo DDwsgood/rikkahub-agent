@@ -96,6 +96,7 @@ import me.rerere.rikkahub.data.model.AssistantAffectScope
 import me.rerere.rikkahub.data.model.MessageNode
 import me.rerere.rikkahub.data.model.replaceRegexes
 import me.rerere.rikkahub.ui.components.richtext.MarkdownBlock
+import me.rerere.rikkahub.ui.components.richtext.LocalStreamingReveal
 import me.rerere.rikkahub.ui.components.richtext.RichContentParser
 import me.rerere.rikkahub.ui.components.richtext.RichMarkdownContent
 import me.rerere.rikkahub.ui.components.richtext.ZoomableAsyncImage
@@ -802,10 +803,14 @@ private fun RenderMessagePartBlocks(
                                 val allowMediaNet = assistant?.enableWebSearch == true
                                 val renderMd: @Composable (String) -> Unit = { md ->
                                     if (loading) {
-                                        MarkdownBlock(
-                                            content = md,
-                                            onClickCitation = handleClickCitation,
-                                        )
+                                        androidx.compose.runtime.CompositionLocalProvider(
+                                            LocalStreamingReveal provides (role == MessageRole.ASSISTANT),
+                                        ) {
+                                            MarkdownBlock(
+                                                content = md,
+                                                onClickCitation = handleClickCitation,
+                                            )
+                                        }
                                     } else {
                                         SelectionContainer {
                                             MarkdownBlock(

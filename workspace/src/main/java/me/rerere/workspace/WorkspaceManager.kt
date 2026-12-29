@@ -660,26 +660,14 @@ class WorkspaceManager(
         sdcardMode: WorkspaceSdcardMode = WorkspaceSdcardMode.NONE,
         extraBindMounts: List<WorkspaceBindMount> = emptyList(),
         shellCompatibilityMode: Boolean = false,
+        sharedWorker: Boolean = false,
     ): BackgroundStatus =
         synchronized(backgroundLifecycleLock) {
             require(command.isNotBlank()) { "Command is required" }
             // Check the cap before spawning PRoot / patching the rootfs.
             background.ensureCapacity(root)
-            val workingDir = resolveCommandWorkingDir(root, cwd)
-
             val process = shellRunner.start(
-                WorkspaceShellContext(
-                    root = root,
-                    command = command,
-                    cwd = cwd,
-                    filesDir = filesDir(root),
-                    linuxDir = linuxDir(root),
-                    tempDir = tempDir(root),
-                    workingDir = workingDir,
-                    timeoutMillis = 0L,
-                    bindMounts = effectiveBindMounts(sdcardMode, extraBindMounts),
-                    shellCompatibilityMode = shellCompatibilityMode,
-                )
+                commandContext(root, command, cwd, 0L, null, sdcardMode, extraBindMounts, shellCompatibilityMode, sharedWorker)
             )
             background.start(root, process, command, cwd)
         }
@@ -703,83 +691,11 @@ class WorkspaceManager(
         sdcardMode: WorkspaceSdcardMode = WorkspaceSdcardMode.NONE,
         extraBindMounts: List<WorkspaceBindMount> = emptyList(),
         shellCompatibilityMode: Boolean = false,
+        sharedWorker: Boolean = false,
     ): TrackedForegroundCommand = synchronized(backgroundLifecycleLock) {
         require(command.isNotBlank()) { "Command is required" }
-        val workingDir = resolveCommandWorkingDir(root, cwd)
         val process = shellRunner.start(
-            WorkspaceShellContext(
-                root = root,
-                command = command,
-                cwd = cwd,
-                filesDir = filesDir(root),
-                linuxDir = linuxDir(root),
-                tempDir = tempDir(root),
-                workingDir = workingDir,
-                timeoutMillis = timeoutMillis,
-                stdin = stdin,
-                bindMounts = effectiveBindMounts(sdcardMode, extraBindMounts),
-                shellCompatibilityMode = shellCompatibilityMode,
-            )
-        )
-        foregroundProcesses.computeIfAbsent(root) { ConcurrentHashMap.newKeySet() }.apply {
-            removeIf { !it.isAlive }
-            add(process)
-        }
-        TrackedForegroundCommand(root = root, process = process)
-    }
-
-    /**
-     * Starts an isolated foreground command that reuses [root]'s installed `linux/` rootfs
-     * toolchain (`bash`, `python3`, `node`, `git`, `rg`, `fd`, `jq`, `curl`, `ssh`, `zip`,
-     * `uv`, etc.) WITHOUT mounting `<workspace>/files` (`/workspace`) or the default workspace
-     * bind mounts (`/skills`, `/upload`, `/tool_outputs`, `/sdcard`, `/shared`). Callers such as
-     * `TaskScratchShell` must pass [bindMounts] that overlay task-private dirs (`/etc`, `/opt`,
-     * `/usr/local`, `/root`, `/home`, `/var`, `/run`, `/dev/shm`, etc.) and deny `/workspace`
-     * plus user-storage targets; this method itself performs no data-path filtering. Restricted
-     * launches also skip [RootfsPatcher] on the shared rootfs (the caller patches its private
-     * `/etc` overlay) and mark guest `/tmp` binds no-dereference. Still registers under
-     * [backgroundLifecycleLock] so rootfs reinstall or workspace deletion tears down running
-     * restricted commands atomically.
-     */
-    fun startTrackedRestrictedCommand(
-        root: String,
-        command: String,
-        guestTempDir: File,
-        prootTempDir: File,
-        bindMounts: List<WorkspaceBindMount> = emptyList(),
-        cwd: String = "",
-        timeoutMillis: Long = DEFAULT_COMMAND_TIMEOUT_MS,
-        stdin: ByteArray? = null,
-        shellCompatibilityMode: Boolean = false,
-        allowedSourceRoot: File? = null,
-    ): TrackedForegroundCommand = synchronized(backgroundLifecycleLock) {
-        require(command.isNotBlank()) { "Command is required" }
-        ensureRestrictedTempDir(prootTempDir, "proot temp")
-        ensureRestrictedTempDir(guestTempDir, "guest /tmp")
-        try {
-            WorkspaceTempDirs.ensureGuestTempSubdirs(guestTempDir)
-        } catch (e: Throwable) {
-            throw WorkspaceShellSecurityException("Restricted shell refused: guest /tmp directory is invalid")
-        }
-        val process = shellRunner.start(
-            WorkspaceShellContext(
-                root = root,
-                command = command,
-                cwd = cwd,
-                filesDir = guestTempDir,
-                linuxDir = linuxDir(root),
-                tempDir = prootTempDir,
-                workingDir = guestTempDir,
-                timeoutMillis = timeoutMillis,
-                stdin = stdin,
-                bindMounts = bindMounts,
-                shellCompatibilityMode = shellCompatibilityMode,
-                mountWorkspace = false,
-                guestTempDirOverride = guestTempDir,
-                skipRootfsPatch = true,
-                noDerefGuestTempBind = true,
-                allowedSourceRoot = allowedSourceRoot,
-            )
+            commandContext(root, command, cwd, timeoutMillis, stdin, sdcardMode, extraBindMounts, shellCompatibilityMode, sharedWorker)
         )
         foregroundProcesses.computeIfAbsent(root) { ConcurrentHashMap.newKeySet() }.apply {
             removeIf { !it.isAlive }
@@ -791,22 +707,6 @@ class WorkspaceManager(
     fun finishTrackedForegroundCommand(tracked: TrackedForegroundCommand) {
         synchronized(backgroundLifecycleLock) {
             foregroundProcesses[tracked.root]?.remove(tracked.process)
-        }
-    }
-
-    private fun ensureRestrictedTempDir(dir: File, label: String) {
-        val path = dir.toPath()
-        if (!Files.exists(path, LinkOption.NOFOLLOW_LINKS)) {
-            if (!dir.mkdirs() && !Files.isDirectory(path, LinkOption.NOFOLLOW_LINKS)) {
-                throw WorkspaceShellSecurityException("Restricted shell refused: cannot create $label directory")
-            }
-        }
-        try {
-            WorkspaceSafeFiles.requireRealDirNoSymlink(dir)
-        } catch (e: Throwable) {
-            throw WorkspaceShellSecurityException(
-                "Restricted shell refused: $label directory is not a real directory",
-            )
         }
     }
 
@@ -907,8 +807,40 @@ class WorkspaceManager(
         }
     }
 
-    private fun resolveCommandWorkingDir(root: String, cwd: String): File {
-        val workingDir = fileSystem.resolve(filesDir(root), cwd)
+    // Workers without the pack use the installed Linux system and the same guest /tmp.
+    // Only the two data mounts and the base for relative working directories change.
+    private fun commandContext(
+        root: String,
+        command: String,
+        cwd: String,
+        timeoutMillis: Long,
+        stdin: ByteArray?,
+        sdcardMode: WorkspaceSdcardMode,
+        extraBindMounts: List<WorkspaceBindMount>,
+        shellCompatibilityMode: Boolean,
+        sharedWorker: Boolean,
+    ): WorkspaceShellContext {
+        val base = if (sharedWorker) WorkspaceTempDirs.ensureGuestTempDir(workspaceDir(root)) else filesDir(root)
+        val mounts = effectiveBindMounts(if (sharedWorker) WorkspaceSdcardMode.NONE else sdcardMode, extraBindMounts)
+        return WorkspaceShellContext(
+            root = root,
+            command = command,
+            cwd = cwd,
+            filesDir = base,
+            linuxDir = linuxDir(root),
+            tempDir = tempDir(root),
+            workingDir = resolveCommandWorkingDir(root, cwd, base),
+            timeoutMillis = timeoutMillis,
+            stdin = stdin,
+            bindMounts = if (sharedWorker) mounts.filterNot { it.isWorkerDataMount() } else mounts,
+            shellCompatibilityMode = shellCompatibilityMode,
+            mountWorkspace = !sharedWorker,
+            sharedWorker = sharedWorker,
+        )
+    }
+
+    private fun resolveCommandWorkingDir(root: String, cwd: String, base: File = filesDir(root)): File {
+        val workingDir = fileSystem.resolve(base, cwd)
         require(workingDir.exists()) { "Working directory does not exist: $cwd" }
         require(workingDir.isDirectory) { "Working path is not a directory: $cwd" }
         return workingDir

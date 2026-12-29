@@ -18,7 +18,7 @@ class BotRoutesCapabilityPacksTest {
         assertTrue("WORKSPACE must not be empty", tools.isNotEmpty())
         assertTrue("workspace_shell" in tools)
         assertTrue("workspace_read_file" in tools)
-        assertTrue("run_js" in tools)
+        assertTrue("run_js" !in tools)
     }
 
     @Test
@@ -49,7 +49,7 @@ class BotRoutesCapabilityPacksTest {
 
         val phoneDaily = byWire.getValue(CapabilityPack.PHONE_DAILY.wire)
         assertTrue("post_notification" in phoneDaily.tools)
-        assertTrue("run_js" in phoneDaily.tools)
+        assertTrue("run_js" !in phoneDaily.tools)
         assertFalse("PHONE_DAILY is not high risk", phoneDaily.highRisk)
 
         val workspace = byWire.getValue(CapabilityPack.WORKSPACE.wire)

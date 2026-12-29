@@ -751,7 +751,7 @@ internal suspend fun resolveAndCopyToCache(
         }
 
         is ShareSource.Workspace -> {
-            val workspaceId = invocationContext.callerWorkspaceId
+            val workspaceId = invocationContext.callerWorkspaceId.takeIf { invocationContext.hasPersistentWorkspace() }
             if (workspaceId.isNullOrBlank()) {
                 throw IOException("No workspace is bound to the current assistant. /workspace/ paths require a bound workspace.")
             }

@@ -79,7 +79,9 @@ private val PROOT_CORE_TOOLS = listOf(
     "ssh",
     "curl",
     "node",
+    "npm",
     "python3",
+    "pip3",
     "uv",
 )
 

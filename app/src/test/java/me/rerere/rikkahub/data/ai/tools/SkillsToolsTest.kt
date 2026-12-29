@@ -23,6 +23,16 @@ class SkillsToolsTest {
     val tempFolder = TemporaryFolder()
 
     @Test
+    fun `legacy script skills are not advertised or auto loaded`() {
+        val dir = tempFolder.newFolder("legacy")
+        dir.resolve("SKILL.md").writeText("Use run_js")
+        val metadata = SkillMetadata(
+            name = "legacy", description = "Old script", compatibility = "js", skillDir = dir, autoLoad = true,
+        )
+        assertTrue(createSkillTools(enabledSkills = setOf("legacy"), allSkills = listOf(metadata)).isEmpty())
+    }
+
+    @Test
     fun `use_skill reads metadata directory when display name differs`() = runBlocking {
         val skillDir = tempFolder.newFolder("directory-name")
         skillDir.resolve("SKILL.md").writeText(

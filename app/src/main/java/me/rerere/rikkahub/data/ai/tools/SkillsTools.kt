@@ -34,7 +34,11 @@ fun createSkillTools(
      */
     contentReader: ((String) -> SkillContent?)? = null,
 ): List<Tool> {
-    val available = allSkills.filter { it.name in enabledSkills }.sortedBy { it.name }
+    // Old installed/custom Gallery scripts require the retired WebView runtime.
+    // Keep their files inspectable, but never advertise or auto-load their instructions.
+    val available = allSkills.filter {
+        it.name in enabledSkills && !it.compatibility?.trim().equals("js", ignoreCase = true)
+    }.sortedBy { it.name }
     // Phase 16 audit fix — read-only accessor so the LLM can show a skill's content
     // without re-installing it. Sits under the same skills surface as use_skill.
     // Keep it available even when no skills are enabled: it still works on disabled
@@ -144,7 +148,7 @@ fun createSkillTools(
                             put(
                                 "available_skills",
                                 kotlinx.serialization.json.buildJsonArray {
-                                    enabledSkills.forEach {
+                                    available.map { it.name }.forEach {
                                         add(kotlinx.serialization.json.JsonPrimitive(it))
                                     }
                                 },

@@ -2005,7 +2005,6 @@ mDNS 주소: .local 호스트네임을 사용하며, IP를 몰라도 같은 네�
   <string name="tool_display_skill_get_content">스킬 내용 읽기</string>
   <string name="tool_display_skill_install_from_url">URL에서 스킬 설치</string>
   <string name="tool_display_skill_install_from_text">텍스트에서 스킬 설치</string>
-  <string name="tool_display_run_js">JS 스킬 실행</string>
   <string name="tool_display_eval_javascript">JavaScript 실행</string>
   <string name="tool_display_clipboard_tool">클립보드</string>
   <string name="tool_display_text_to_speech">텍스트 음성 변환</string>

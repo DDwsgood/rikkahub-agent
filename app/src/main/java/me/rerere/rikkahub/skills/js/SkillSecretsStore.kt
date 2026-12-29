@@ -18,8 +18,7 @@ private const val TAG = "SkillSecretsStore"
 /**
  * Phase 18 — encrypted per-skill secret storage. Skills that hit a third-party API
  * (Wikipedia behind auth, OpenWeatherMap, etc.) ask the user for an API key which we
- * persist locally encrypted. The `run_js` tool reads via [get] when the LLM passes
- * `secret_key` in args.
+ * persist locally encrypted. Legacy data stays on device; no model tool reads this store.
  *
  * Encryption: AES/GCM with an Android-Keystore-backed master key. Falls back to
  * obfuscated plaintext if the keystore is unavailable (very old / rooted devices) so the

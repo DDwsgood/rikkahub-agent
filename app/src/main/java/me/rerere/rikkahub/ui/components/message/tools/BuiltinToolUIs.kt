@@ -926,20 +926,6 @@ private fun ScrapeWebPreview(content: JsonElement) {
 // fell through to the generic wrench icon + raw tool name. Ported from the fork's
 // pre-merge getToolIcon/title branches so the steps read the same as before.
 
-/** JS skill execution (run_js). */
-object RunJsToolUI : ToolUIRenderer {
-    override val toolName: String = "run_js"
-
-    override fun icon(context: ToolUIContext): ImageVector = HugeIcons.MagicWand01
-
-    @Composable
-    override fun title(context: ToolUIContext): String {
-        val base = toolDisplayName(toolName)
-        val skillName = context.arguments.getStringContent("skill_name").orEmpty()
-        return if (skillName.isNotBlank()) "$base: $skillName" else base
-    }
-}
-
 // System-intent tools fire a system intent the user finalises in the destination
 // app. The title prefers the executed result's `summary` field (e.g. "Calendar
 // event: Lunch") and falls back to an args-derived preview pre-execution.

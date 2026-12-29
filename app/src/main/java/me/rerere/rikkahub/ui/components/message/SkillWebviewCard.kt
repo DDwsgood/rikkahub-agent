@@ -31,10 +31,7 @@ import java.net.URLEncoder
 
 /**
  * Pass 3 (Phase 18B-card): chat-side renderer for `UIMessagePart.Text` parts whose
- * metadata carries a `rikkahub.webview` block. Emitted by JS skills via
- * [me.rerere.rikkahub.skills.js.RunJsTool] when a skill returns a `webview` payload.
- *
- * The shape we look for, written by Phase 20-audit's `runJsTool` change:
+ * metadata carries a `rikkahub.webview` block. Retained for saved skill output:
  *
  * ```json
  * {
@@ -150,7 +147,7 @@ internal fun SkillWebviewCardOrNull(
  * Cheap predicate for whether this part carries a usable `rikkahub.webview` metadata
  * block, without doing the full render. Shares [extractWebviewMeta] so it can never
  * disagree with what [SkillWebviewCardOrNull] actually renders - used by
- * [ChatMessageToolStep] to decide whether a `run_js` tool's nested output parts should
+ * [ChatMessageToolStep] to decide whether a legacy skill tool's nested output parts should
  * make the step expandable and get rendered as webview cards.
  */
 internal fun UIMessagePart.Text.hasSkillWebviewMeta(): Boolean =

@@ -2005,7 +2005,6 @@
   <string name="tool_display_skill_get_content">Прочитать навык</string>
   <string name="tool_display_skill_install_from_url">Установить навык по URL</string>
   <string name="tool_display_skill_install_from_text">Установить навык из текста</string>
-  <string name="tool_display_run_js">Запустить JS-навык</string>
   <string name="tool_display_eval_javascript">Выполнить JavaScript</string>
   <string name="tool_display_clipboard_tool">Буфер обмена</string>
   <string name="tool_display_text_to_speech">Озвучивание текста</string>

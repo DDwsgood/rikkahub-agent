@@ -160,7 +160,8 @@ sealed class LocalToolOption {
     @Serializable @SerialName("cost_guards")         data object CostGuards         : LocalToolOption()
     @Serializable @SerialName("workflows")           data object Workflows          : LocalToolOption()
     @Serializable @SerialName("skill_import")        data object SkillImport        : LocalToolOption()
-    @Serializable @SerialName("js_skills")           data object JsSkills           : LocalToolOption()
+    // Decode existing assistant settings and backups; this retired option mounts no tools.
+    @Serializable @SerialName("js_skills") data object LegacyJsSkills : LocalToolOption()
     @Serializable @SerialName("system_intents")      data object SystemIntents      : LocalToolOption()
     @Serializable @SerialName("browser")             data object Browser            : LocalToolOption()
 
@@ -328,8 +329,6 @@ class LocalTools(
     private val workflowEngine: me.rerere.rikkahub.workflow.execution.WorkflowEngine,
     private val skillUrlImporter: me.rerere.rikkahub.skills.SkillUrlImporter,
     private val skillManager: me.rerere.rikkahub.data.files.SkillManager,
-    private val jsSkillRunner: me.rerere.rikkahub.skills.js.JsSkillRunner,
-    private val skillSecretsStore: me.rerere.rikkahub.skills.js.SkillSecretsStore,
     // Browser per-tool toggle store. Pass 2 reads a [snapshotBlocking] of the map so each
     // tool factory gates its own registration on whether the user has flipped it on. Master
     // toggle ([LocalToolOption.Browser]) acts as the group on/off; per-tool toggles act as
@@ -831,11 +830,6 @@ class LocalTools(
             tools.add(me.rerere.rikkahub.skills.skillInstallFromUrlTool(skillUrlImporter, settingsStore, skillManager))
             tools.add(me.rerere.rikkahub.skills.skillInstallFromTextTool(skillUrlImporter, settingsStore, skillManager))
         }
-        if (options.contains(LocalToolOption.JsSkills)) {
-            tools.add(me.rerere.rikkahub.skills.js.runJsTool(
-                context, skillManager, jsSkillRunner, skillSecretsStore,
-            ))
-        }
         if (options.contains(LocalToolOption.SystemIntents)) {
             tools.add(me.rerere.rikkahub.data.ai.tools.local.createCalendarEventTool(context, invocationContext, interactiveToolStreamer))
             tools.add(me.rerere.rikkahub.data.ai.tools.local.createContactTool(context, invocationContext, interactiveToolStreamer))
@@ -976,7 +970,7 @@ internal fun categorizeTool(name: String): String = when {
         "notification_status"
     ) -> "notification"
     name.startsWith("workspace_") -> "workspace"
-    name.startsWith("skill_") || name == "run_js" -> "skill"
+    name.startsWith("skill_") -> "skill"
     name in setOf(
         "tap", "long_press", "swipe", "scroll", "find_node", "click_node",
         "set_text", "global_action", "wake_screen"

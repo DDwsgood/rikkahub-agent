@@ -49,6 +49,8 @@ internal object RikkaUiChecker {
 
     private val REQUIRED_PROPS: Map<String, Set<String>> = mapOf(
         "Slider" to setOf("value", "min", "max"),
+        "DiscreteSlider" to setOf("value", "min", "max", "step"),
+        "ContinuousSlider" to setOf("value", "min", "max"),
         "Segmented" to setOf("value", "options"),
         "Stepper" to setOf("value"),
         "Toggle" to setOf("checked", "label"),
@@ -72,14 +74,105 @@ internal object RikkaUiChecker {
         ("Button" to "size") to setOf("sm", "md"),
         ("Segmented" to "size") to setOf("sm", "md"),
         ("MetricRow" to "tone") to setOf("default", "accent", "info", "success", "warning", "danger", "muted"),
-        ("Callout" to "tone") to setOf("info", "success", "warning", "danger", "neutral"),
+        ("Stat" to "tone") to setOf("default", "accent", "info", "success", "warning", "danger", "muted"),
+        ("Callout" to "tone") to setOf("info", "accent", "success", "warning", "danger", "neutral"),
         ("Progress" to "tone") to setOf("accent", "success", "warning", "danger", "info"),
         ("Flow" to "layout") to setOf("flow", "tree", "auto"),
+        ("Tree" to "layout") to setOf("auto", "tidy", "outline", "tree"),
         ("SearchImage" to "kind") to me.rerere.rikkahub.ui.components.richtext.mediaKinds,
         ("Media" to "layout") to setOf("auto", "side", "stack"),
         ("Chart" to "type") to setOf("bar", "stacked-bar", "line", "area", "donut", "pie", "spark", "sparkline", "radar"),
         ("Step" to "status") to setOf("done", "active", "pending", "warn", "error"),
         ("TextInput" to "type") to setOf("text", "number", "search"),
+        ("Slider" to "scale") to setOf("linear", "log"),
+        ("Slider" to "bounds") to setOf("[]", "()", "(]", "[)", "closed", "open", "left-open", "right-open", "open-closed", "closed-open"),
+        ("ContinuousSlider" to "scale") to setOf("linear", "log"),
+        ("ContinuousSlider" to "bounds") to setOf("[]", "()", "(]", "[)", "closed", "open", "left-open", "right-open", "open-closed", "closed-open"),
+    )
+
+    private val UNIVERSAL_PROPS = setOf("show", "key")
+    private val SLIDER_KNOWN_PROPS = setOf(
+        "value", "min", "max", "step", "label", "unit", "valueText", "marks", "presets",
+        "bounds", "scale", "snaps", "snapTo", "fit", "minSpan", "pan",
+    )
+    private val KNOWN_PROPS: Map<String, Set<String>> = mapOf(
+        "card" to setOf("padding", "gap", "variant", "radius", "align", "exportable", "pinnable"),
+        "box" to setOf("gap", "padding", "background", "radius", "border", "direction", "align", "justify", "wrap", "width"),
+        "row" to setOf("gap", "align", "justify", "wrap"),
+        "grid" to setOf("columns", "minColumnWidth", "gap"),
+        "grid-item" to setOf("span", "gap"),
+        "title" to setOf("level", "size", "weight", "color", "tabular", "align"),
+        "text" to setOf("size", "weight", "color", "tabular", "align", "italic", "mono", "strike", "truncate"),
+        "badge" to setOf("color", "tone", "variant", "icon", "tabular"),
+        "icon" to setOf("name", "size", "color", "variant"),
+        "divider" to setOf("spacing", "vertical"),
+        "spacer" to setOf("size"),
+        "list" to setOf("marker", "gap"),
+        "list-item" to setOf("icon"),
+        "link" to setOf("href"),
+        "image" to setOf("src", "ref", "alt", "ratio", "fit", "caption"),
+        "slot" to emptySet(),
+        "Slider" to SLIDER_KNOWN_PROPS,
+        "DiscreteSlider" to SLIDER_KNOWN_PROPS,
+        "ContinuousSlider" to SLIDER_KNOWN_PROPS,
+        "Segmented" to setOf("value", "options", "block", "size"),
+        "Button" to setOf("variant", "tone", "size", "icon", "disabled", "block"),
+        "Stepper" to setOf("value", "min", "max", "step", "label", "unit", "fit"),
+        "Toggle" to setOf("checked", "label", "description"),
+        "TextInput" to setOf("value", "label", "type", "prefix", "suffix", "placeholder", "fit"),
+        "Tabs" to setOf("value"),
+        "Tab" to setOf("value", "label", "icon", "badge"),
+        "Collapsible" to setOf("title", "badge", "icon", "defaultOpen", "open"),
+        "Steps" to emptySet(),
+        "Step" to setOf("title", "status", "time", "icon"),
+        "Flashcard" to setOf("front", "back", "hint", "tag"),
+        "Quiz" to setOf("question", "options", "answer", "explanation", "value"),
+        "MetricRow" to setOf("label", "value", "sub", "icon", "tone"),
+        "Callout" to setOf("tone", "title", "icon"),
+        "Progress" to setOf("value", "max", "label", "valueText", "tone", "animate"),
+        "Stat" to setOf("label", "value", "unit", "delta", "trend", "caption", "icon", "tone"),
+        "Number" to setOf("value", "unit", "animate"),
+        "Chart" to setOf("type", "data", "x", "y", "names", "colors", "color", "format", "goal", "goalLabel", "animate", "height", "unit", "title"),
+        "Gauge" to setOf("value", "min", "max", "label", "zones", "animate", "unit"),
+        "DataTable" to setOf("data", "columns", "sortable", "exportable"),
+        "QRCode" to setOf("value", "label", "size"),
+        "CodeBlock" to setOf("code", "lang"),
+        "Skeleton" to setOf("height"),
+        "Media" to setOf("src", "ref", "alt", "layout", "ratio", "fit", "caption"),
+        "SearchImage" to setOf("query", "kind", "alt", "canonical", "context", "ratio", "fit"),
+        "SourceList" to setOf("items"),
+        "Flow" to setOf("nodes", "edges", "groups", "highlight", "direction", "routing", "layout", "selected", "alt", "title"),
+        "Tree" to setOf("nodes", "edges", "groups", "highlight", "direction", "routing", "layout", "selected", "alt", "title"),
+        "Sequence" to setOf("participants", "messages", "step", "activations", "reveal", "alt", "title"),
+        "Plot" to setOf(
+            "fn", "functions", "data", "series", "domain", "range",
+            "xAxis", "yAxis", "xLabel", "yLabel", "xUnit", "yUnit", "xScale", "yScale",
+            "xFormat", "yFormat", "xTicks", "yTicks", "grid", "axes", "legend",
+            "points", "features", "asymptotes", "areas", "bands", "lines",
+            "tangent", "aspect", "x", "fit", "label", "color", "tone", "mode",
+            "interactive", "height", "alt", "title",
+        ),
+    )
+    private val KNOWN_EVENTS: Map<String, Set<String>> = mapOf(
+        "card" to setOf("click"),
+        "box" to setOf("click"),
+        "row" to setOf("click"),
+        "Button" to setOf("click"),
+        "Slider" to setOf("change"),
+        "DiscreteSlider" to setOf("change"),
+        "ContinuousSlider" to setOf("change"),
+        "Segmented" to setOf("change"),
+        "Stepper" to setOf("change"),
+        "Toggle" to setOf("change"),
+        "TextInput" to setOf("change"),
+        "Tabs" to setOf("change"),
+        "Collapsible" to setOf("change"),
+        "Quiz" to setOf("change"),
+        "Flow" to setOf("change"),
+        "Tree" to setOf("change"),
+        "Sequence" to setOf("change"),
+        "Plot" to setOf("change"),
+        "svg" to setOf("click", "drag"),
     )
 
     fun check(source: String?): RikkaCheckResult {
@@ -123,8 +216,9 @@ internal object RikkaUiChecker {
                                             }
                                             is RikkaAttrValue.ExprVal -> {
                                                 stateStaticExprs[a.name] = v.expr
-                                                if (v.expr is RikkaExpr.Literal && v.expr.value != null) {
-                                                    stateStaticVals[a.name] = v.expr.value
+                                                val sv = staticExprValue(v.expr)
+                                                if (sv !== DYNAMIC_STATIC && sv != null) {
+                                                    stateStaticVals[a.name] = sv
                                                 }
                                             }
                                             else -> {}
@@ -282,6 +376,12 @@ internal object RikkaUiChecker {
                             } else null
                             add("unknown-component", DiagnosticSeverity.ERROR, "<$tag> is not a known rikka-ui component", node.pos, lowerHint)
                         }
+                        if (!node.svg && (tag == "DiscreteSlider" || tag == "ContinuousSlider")) {
+                            add("deprecated-component", DiagnosticSeverity.WARNING, "<$tag> is unified into <Slider>; use <Slider> with step=\"any\" / scale / bounds / snaps / fit", node.pos)
+                        }
+
+                        val knownProps = if (!node.svg) KNOWN_PROPS[tag] else null
+                        val knownEvents = if (node.svg) KNOWN_EVENTS["svg"] else KNOWN_EVENTS[tag]
 
                         // Attribute checks
                         for (a in node.attrs) {
@@ -290,6 +390,7 @@ internal object RikkaUiChecker {
                                 an.startsWith("class:") || an.startsWith("style:")
                             ) {
                                 add("blocked-style", DiagnosticSeverity.ERROR, "Raw CSS attribute \"$an\" on <$tag> is forbidden", node.pos)
+                                continue
                             }
                             val lowerAn = an.lowercase()
                             if (lowerAn == "href" || lowerAn == "xlink:href" || lowerAn == "src" || lowerAn == "poster") {
@@ -298,8 +399,24 @@ internal object RikkaUiChecker {
                                     add("blocked-url", DiagnosticSeverity.ERROR, "$an on <$tag> uses a blocked URL scheme", node.pos)
                                 }
                             }
-                            if ((an.startsWith("on:") || Regex("""^on[A-Z]""").containsMatchIn(an)) && a.value !is RikkaAttrValue.ExprVal) {
+                            val isEventAttr = an.startsWith("on:") || Regex("""^on[A-Z]""").containsMatchIn(an)
+                            if (isEventAttr && a.value !is RikkaAttrValue.ExprVal) {
                                 add("bad-handler", DiagnosticSeverity.ERROR, "Handler \"$an\" on <$tag> must be in braces {…}", node.pos)
+                            }
+                            if (an != "..." && tag !in templates) {
+                                if (isEventAttr) {
+                                    val evName = if (an.startsWith("on:")) an.removePrefix("on:").lowercase() else an.drop(2).lowercase()
+                                    if (knownEvents != null && evName !in knownEvents) {
+                                        add("unknown-prop", DiagnosticSeverity.WARNING, "Event \"$an\" is not supported on <$tag>", node.pos)
+                                    } else if (!node.svg && knownProps != null && knownEvents == null) {
+                                        add("unknown-prop", DiagnosticSeverity.WARNING, "Event \"$an\" is not supported on <$tag>", node.pos)
+                                    }
+                                } else if (!node.svg && knownProps != null) {
+                                    val baseProp = an.removePrefix("bind:")
+                                    if (baseProp !in UNIVERSAL_PROPS && baseProp !in knownProps) {
+                                        add("unknown-prop", DiagnosticSeverity.WARNING, "Unknown attribute \"$an\" on <$tag> will be ignored", node.pos)
+                                    }
+                                }
                             }
                             val enumAllowed = if (tag in setOf("image", "SearchImage", "Media")) {
                                 when (an) {
@@ -323,7 +440,7 @@ internal object RikkaUiChecker {
 
                         // Required props
                         val alternatives = if (node.svg) emptySet() else when (tag) {
-                            "Plot" -> setOf("functions", "data", "fn")
+                            "Plot" -> setOf("functions", "data", "fn", "series")
                             "Media", "image" -> setOf("ref", "src")
                             else -> emptySet()
                         }
@@ -359,15 +476,18 @@ internal object RikkaUiChecker {
                                 "Flow", "Tree" -> {
                                     val nodesAttr = effectivePropAttr(node, "nodes")
                                     if (nodesAttr != null) {
+                                        val nodesStatic = staticAttrValue(nodesAttr)
                                         val ids = validateDiagramNodeList(
-                                            tag, "nodes", staticAttrValue(nodesAttr), validateParent = true, issue = structuralIssue,
+                                            tag, "nodes", nodesStatic, validateParent = true, issue = structuralIssue,
                                         )
                                         val edgesAttr = effectivePropAttr(node, "edges")
+                                        val edgesStatic = edgesAttr?.let { staticAttrValue(it) }
                                         if (edgesAttr != null) {
                                             validateDiagramEdgeList(
-                                                tag, "edges", staticAttrValue(edgesAttr), ids, requireNonEmpty = false, issue = structuralIssue,
+                                                tag, "edges", edgesStatic, ids, requireNonEmpty = false, issue = structuralIssue,
                                             )
                                         }
+                                        reviewGraphStyle(tag, node, nodesStatic, edgesStatic, structuralIssue)
                                     }
                                     if (hasMeaningfulChildren(node.children)) {
                                         add("unexpected-children", DiagnosticSeverity.ERROR,
@@ -376,18 +496,22 @@ internal object RikkaUiChecker {
                                 }
                                 "Sequence" -> {
                                     val participantsAttr = effectivePropAttr(node, "participants")
+                                    val pVal = participantsAttr?.let { staticAttrValue(it) }
                                     val ids = if (participantsAttr != null) {
                                         validateDiagramNodeList(
-                                            tag, "participants", staticAttrValue(participantsAttr),
+                                            tag, "participants", pVal,
                                             validateParent = false, issue = structuralIssue,
                                         )
                                     } else null
+                                    if (pVal is List<*>) {
+                                        if (pVal.size in 13..64) {
+                                            structuralIssue("too-many", DiagnosticSeverity.ERROR, "<Sequence> supports at most 12 participants")
+                                        }
+                                        reviewNodeStyle(tag, pVal, structuralIssue)
+                                    }
                                     val messagesAttr = effectivePropAttr(node, "messages")
                                     if (messagesAttr != null) {
-                                        validateDiagramEdgeList(
-                                            tag, "messages", staticAttrValue(messagesAttr), ids,
-                                            requireNonEmpty = true, issue = structuralIssue,
-                                        )
+                                        validateSequenceMessages(staticAttrValue(messagesAttr), ids, structuralIssue)
                                     }
                                     if (hasMeaningfulChildren(node.children)) {
                                         add("unexpected-children", DiagnosticSeverity.ERROR,
@@ -411,10 +535,19 @@ internal object RikkaUiChecker {
                                     val functions = if (functionsAttr != null) {
                                         validatePlotFunctions(functionsAttr, structuralIssue)
                                     } else null
-                                    val hasFunctions = fnAttr != null || (functionsAttr != null && (functions == null || functions > 0))
+                                    val seriesAttr = effectivePropAttr(node, "series")
+                                    if (seriesAttr != null) {
+                                        validatePlotSeries(staticAttrValue(seriesAttr), structuralIssue)
+                                    }
+                                    reviewPlotStyle(node, structuralIssue)
+                                    val hasFunctions = fnAttr != null || seriesAttr != null || (functionsAttr != null && (functions == null || functions > 0))
                                     val dataAttr = effectivePropAttr(node, "data")
                                     if (dataAttr != null) {
                                         validatePlotData(dataAttr, hasFunctions, structuralIssue)
+                                    }
+                                    val plotFitAttr = effectivePropAttr(node, "fit")
+                                    if (plotFitAttr is RikkaAttrValue.ExprVal) {
+                                        validatePlotCallableExpr(plotFitAttr.expr, "Plot fit", structuralIssue)
                                     }
                                     for (axis in listOf("domain", "range")) {
                                         val attr = effectivePropAttr(node, axis) ?: continue
@@ -452,18 +585,55 @@ internal object RikkaUiChecker {
                                 }
                                 "SearchImage" -> requireNonBlankStaticProperty("query")
                                 "DataTable" -> validateDataTable(node, stateStaticExprs, structuralIssue)
+                                "Chart" -> {
+                                    val fmtAttr = effectivePropAttr(node, "format")
+                                    if (fmtAttr is RikkaAttrValue.ExprVal) {
+                                        validatePlotCallableExpr(fmtAttr.expr, "Chart format", structuralIssue)
+                                    }
+                                    val colAttr = effectivePropAttr(node, "color")
+                                    if (colAttr is RikkaAttrValue.ExprVal && colAttr.expr is RikkaExpr.Arrow) {
+                                        validatePlotCallableExpr(colAttr.expr, "Chart color", structuralIssue)
+                                    }
+                                }
+                                "TextInput" -> {
+                                    val fitAttr = effectivePropAttr(node, "fit")
+                                    if (fitAttr is RikkaAttrValue.ExprVal) {
+                                        validatePlotCallableExpr(fitAttr.expr, "TextInput fit", structuralIssue)
+                                    }
+                                }
                                 else -> {}
                             }
                         }
 
-                        // Static numeric range/step diagnostics (dynamic values are validated and clamped at runtime)
-                        if (tag in setOf("Stepper", "Slider", "Gauge") && node.attrs.none { it.name == "..." }) {
-                            // Mirror evalPropsMap: `prop` and `bind:prop` write the same key, last attribute wins.
+                        // Static numeric range/step/scale/fit diagnostics (dynamic values are validated and clamped at runtime)
+                        if (tag in setOf("Stepper", "Slider", "DiscreteSlider", "ContinuousSlider", "Gauge") && node.attrs.none { it.name == "..." }) {
                             val rawMinAttr = effectivePropAttr(node, "min")
                             val rawMaxAttr = effectivePropAttr(node, "max")
                             val rawValueAttr = effectivePropAttr(node, "value")
                             val rawStepAttr = effectivePropAttr(node, "step")
+                            val scaleAttr = effectivePropAttr(node, "scale")
+                            val boundsAttr = effectivePropAttr(node, "bounds")
+                            val snapsAttr = effectivePropAttr(node, "snaps")
+                            val snapToAttr = effectivePropAttr(node, "snapTo")
+                            val fitAttr = effectivePropAttr(node, "fit")
+
+                            val stepStaticVal = rawStepAttr?.let { staticAttrValue(it) }
+                            val stepIsAny = stepStaticVal is String && stepStaticVal.trim().equals("any", ignoreCase = true)
+                            val scaleStaticVal = scaleAttr?.let { staticAttrValue(it) }
+                            val scaleIsFn = scaleAttr is RikkaAttrValue.ExprVal && scaleAttr.expr is RikkaExpr.Arrow
+                            val isLogScale = scaleStaticVal is String && scaleStaticVal.trim().equals("log", ignoreCase = true)
+                            val snapsIsFn = (snapsAttr is RikkaAttrValue.ExprVal &&
+                                (snapsAttr.expr is RikkaExpr.Arrow ||
+                                    (snapsAttr.expr is RikkaExpr.ArrayLit && snapsAttr.expr.items.any { it is RikkaArg.Value && it.expr is RikkaExpr.Arrow }))) ||
+                                snapToAttr != null
+
                             val staticValueAttr = staticNumber(rawValueAttr)
+                            var staticValAny = rawValueAttr?.let { staticAttrValue(it) }
+                            if (staticValAny === DYNAMIC_STATIC && rawValueAttr is RikkaAttrValue.ExprVal &&
+                                rawValueAttr.expr is RikkaExpr.Ident && stateStaticVals.containsKey(rawValueAttr.expr.name)
+                            ) {
+                                staticValAny = stateStaticVals[rawValueAttr.expr.name]
+                            }
                             val rawCur = if (rawValueAttr == null) 0.0 else staticValueAttr
                             val stepperMinDefault = if (rawCur != null && rawCur.isFinite() && rawCur < 1.0) minOf(0.0, rawCur) else 0.0
                             val minStatic = staticNumber(rawMinAttr)
@@ -485,40 +655,116 @@ internal object RikkaUiChecker {
                                 !maxStatic.isFinite() -> if (tag == "Stepper") 99.0 else 100.0
                                 else -> maxStatic
                             }
-                            if (effectiveMin != null && effectiveMax != null && effectiveMin > effectiveMax) {
+                            val strictRange = tag == "ContinuousSlider" || stepIsAny || isLogScale || scaleIsFn
+                            if (effectiveMin != null && effectiveMax != null && (if (strictRange) effectiveMin >= effectiveMax else effectiveMin > effectiveMax)) {
                                 add(
                                     "invalid-range",
                                     DiagnosticSeverity.ERROR,
-                                    "<$tag> min (${RikkaUiExpr.formatNum(effectiveMin)}) is greater than max (${RikkaUiExpr.formatNum(effectiveMax)})",
+                                    "<$tag> min (${RikkaUiExpr.formatNum(effectiveMin)}) ${if (strictRange) "must be less than" else "is greater than"} max (${RikkaUiExpr.formatNum(effectiveMax)})",
                                     node.pos,
                                     if (tag == "Stepper") {
                                         "Set min <= max; when min is above 99 provide an explicit max."
+                                    } else if (strictRange) {
+                                        "Set min < max."
                                     } else {
                                         "Set min <= max."
                                     },
                                 )
-                            } else if (effectiveMin != null && effectiveMax != null &&
-                                rawValueAttr != null && staticValueAttr != null && staticValueAttr.isFinite() &&
-                                (staticValueAttr < effectiveMin || staticValueAttr > effectiveMax)
-                            ) {
-                                add(
-                                    "value-out-of-range",
-                                    DiagnosticSeverity.WARNING,
-                                    "<$tag> value (${RikkaUiExpr.formatNum(staticValueAttr)}) is outside ${RikkaUiExpr.formatNum(effectiveMin)}..${RikkaUiExpr.formatNum(effectiveMax)}",
-                                    node.pos,
-                                    "The control clamps out-of-range values; keep value within min..max.",
-                                )
+                            } else if (effectiveMin != null && effectiveMax != null && rawValueAttr != null) {
+                                if (staticValAny is List<*>) {
+                                    val a = (staticValAny.getOrNull(0) as? Number)?.toDouble()?.takeIf { it.isFinite() }
+                                    val b = (staticValAny.getOrNull(1) as? Number)?.toDouble()?.takeIf { it.isFinite() }
+                                    if (staticValAny.size != 2) {
+                                        add("invalid-range", DiagnosticSeverity.ERROR, "<$tag> interval value must be a 2-number array [start, end]", node.pos)
+                                    } else if (a != null && b != null) {
+                                        if (a > b) add("invalid-range", DiagnosticSeverity.WARNING, "<$tag> interval [${RikkaUiExpr.formatNum(a)}, ${RikkaUiExpr.formatNum(b)}] is inverted and will be sorted", node.pos)
+                                        if (a < effectiveMin || b > effectiveMax) {
+                                            add("value-out-of-range", DiagnosticSeverity.WARNING, "<$tag> interval is outside ${RikkaUiExpr.formatNum(effectiveMin)}..${RikkaUiExpr.formatNum(effectiveMax)}", node.pos)
+                                        }
+                                    }
+                                } else if (staticValueAttr != null && staticValueAttr.isFinite() &&
+                                    (staticValueAttr < effectiveMin || staticValueAttr > effectiveMax)
+                                ) {
+                                    add(
+                                        "value-out-of-range",
+                                        DiagnosticSeverity.WARNING,
+                                        "<$tag> value (${RikkaUiExpr.formatNum(staticValueAttr)}) is outside ${RikkaUiExpr.formatNum(effectiveMin)}..${RikkaUiExpr.formatNum(effectiveMax)}",
+                                        node.pos,
+                                        "The control clamps out-of-range values; keep value within min..max.",
+                                    )
+                                }
                             }
-                            if (tag != "Gauge" && rawStepAttr != null) {
+                            val isSliderTag = tag == "Slider" || tag == "DiscreteSlider" || tag == "ContinuousSlider"
+                            if (tag == "ContinuousSlider" && rawStepAttr != null && !stepIsAny) {
+                                add("ignored-prop", DiagnosticSeverity.WARNING, "<ContinuousSlider> is continuous and does not use numeric step; use <Slider step=\"any\"> or <Slider step={n}>", node.pos)
+                            } else if (tag != "Gauge" && rawStepAttr != null && !stepIsAny) {
                                 val staticStep = staticNumber(rawStepAttr)
                                 if (staticStep != null && (!staticStep.isFinite() || staticStep <= 0.0)) {
                                     add(
                                         "invalid-step",
                                         DiagnosticSeverity.WARNING,
-                                        "<$tag> step must be a finite number greater than 0",
+                                        "<$tag> step must be a finite number greater than 0 or \"any\"",
                                         node.pos,
                                         "Invalid step values fall back to 1 at runtime.",
                                     )
+                                } else if (isSliderTag && staticStep != null && effectiveMin != null && effectiveMax != null &&
+                                    effectiveMax > effectiveMin && staticStep > (effectiveMax - effectiveMin) + 1e-9
+                                ) {
+                                    add(
+                                        "invalid-step",
+                                        DiagnosticSeverity.WARNING,
+                                        "<$tag> step (${RikkaUiExpr.formatNum(staticStep)}) exceeds range span (${RikkaUiExpr.formatNum(effectiveMax - effectiveMin)})",
+                                        node.pos,
+                                        "Use a smaller step or step=\"any\" for continuous values.",
+                                    )
+                                }
+                            } else if (tag == "Slider" && rawStepAttr == null && !isLogScale && !scaleIsFn && boundsAttr == null && !snapsIsFn &&
+                                effectiveMin != null && effectiveMax != null && effectiveMax > effectiveMin && (effectiveMax - effectiveMin) <= 1.0
+                            ) {
+                                add(
+                                    "invalid-step",
+                                    DiagnosticSeverity.WARNING,
+                                    "<Slider> range span (${RikkaUiExpr.formatNum(effectiveMax - effectiveMin)}) is <= 1 with default step 1; add step=\"any\" for continuous values or a smaller step",
+                                    node.pos,
+                                )
+                            }
+                            if (isSliderTag) {
+                                if (isLogScale && effectiveMin != null && effectiveMin <= 0.0) {
+                                    add("invalid-range", DiagnosticSeverity.ERROR, "<$tag> scale=\"log\" requires min > 0", node.pos)
+                                }
+                                if (scaleAttr is RikkaAttrValue.ExprVal && scaleAttr.expr is RikkaExpr.Arrow) {
+                                    validatePlotCallableExpr(scaleAttr.expr, "$tag scale", structuralIssue)
+                                }
+                                if (snapsAttr is RikkaAttrValue.ExprVal) {
+                                    when (val se = snapsAttr.expr) {
+                                        is RikkaExpr.Arrow -> validatePlotCallableExpr(se, "$tag snaps", structuralIssue)
+                                        is RikkaExpr.ArrayLit -> se.items.forEach { it ->
+                                            if (it is RikkaArg.Value && it.expr is RikkaExpr.Arrow) validatePlotCallableExpr(it.expr, "$tag snaps entries", structuralIssue)
+                                        }
+                                        else -> {}
+                                    }
+                                }
+                                if (snapToAttr != null) {
+                                    add("deprecated-prop", DiagnosticSeverity.WARNING, "<$tag> snapTo is merged into snaps; prefer snaps={fn}", node.pos)
+                                    if (snapToAttr is RikkaAttrValue.ExprVal) {
+                                        when (val se = snapToAttr.expr) {
+                                            is RikkaExpr.Arrow -> validatePlotCallableExpr(se, "$tag snapTo", structuralIssue)
+                                            is RikkaExpr.ArrayLit -> se.items.forEach { it ->
+                                                if (it is RikkaArg.Value) validatePlotCallableExpr(it.expr, "$tag snapTo entries", structuralIssue)
+                                            }
+                                            else -> {}
+                                        }
+                                    }
+                                }
+                            }
+                            if ((isSliderTag || tag == "Stepper") && fitAttr is RikkaAttrValue.ExprVal) {
+                                validatePlotCallableExpr(fitAttr.expr, "$tag fit", structuralIssue)
+                            }
+                            val rawMinSpanAttr = effectivePropAttr(node, "minSpan")
+                            if (rawMinSpanAttr != null) {
+                                val ms = staticNumber(rawMinSpanAttr)
+                                if (ms != null && (!ms.isFinite() || ms <= 0.0)) {
+                                    add("invalid-range", DiagnosticSeverity.WARNING, "<$tag> minSpan must be greater than 0", node.pos)
                                 }
                             }
                         }
@@ -556,7 +802,7 @@ internal object RikkaUiChecker {
 
         // 4. Parser diagnostics
         for (d in doc.diagnostics) {
-            val sev = if (d.code in setOf("unclosed-element", "unknown-tag", "blocked-tag")) {
+            val sev = if (d.code in setOf("unclosed-element", "unclosed-tag", "blocked-tag")) {
                 DiagnosticSeverity.ERROR
             } else {
                 d.severity
@@ -969,6 +1215,9 @@ internal object RikkaUiChecker {
         is RikkaExpr.Arrow -> validatePlotCallableExpr(expr, "Plot functions entries", issue)
         is RikkaExpr.ObjectLit -> {
             var fnExpr: RikkaExpr? = null
+            var polarR: RikkaExpr? = null
+            var paramX: RikkaExpr? = null
+            var paramY: RikkaExpr? = null
             var ambiguous = false
             for (prop in expr.props) {
                 when (prop) {
@@ -985,21 +1234,323 @@ internal object RikkaUiChecker {
                         } else {
                             prop.key
                         }
-                        if (key == "fn") fnExpr = prop.value
+                        when (key) {
+                            "fn" -> fnExpr = prop.value
+                            "r" -> polarR = prop.value
+                            "x" -> paramX = prop.value
+                            "y" -> paramY = prop.value
+                        }
                     }
                 }
             }
-            val fn = fnExpr
             when {
-                fn != null -> validatePlotCallableExpr(fn, "Plot functions fn", issue)
+                fnExpr != null -> validatePlotCallableExpr(fnExpr, "Plot functions fn", issue)
+                polarR != null -> validatePlotCallableExpr(polarR, "Plot polar r", issue)
+                paramX != null && paramY != null -> {
+                    val okX = validatePlotCallableExpr(paramX, "Plot parametric x", issue)
+                    val okY = validatePlotCallableExpr(paramY, "Plot parametric y", issue)
+                    if (okX == false || okY == false) false else if (okX == true && okY == true) true else null
+                }
                 ambiguous -> null
                 else -> {
-                    issue("missing-prop", DiagnosticSeverity.ERROR, "Plot functions entries need an fn function")
+                    issue("missing-prop", DiagnosticSeverity.ERROR, "Plot functions entries need an fn, r, or x/y function")
                     false
                 }
             }
         }
         else -> validatePlotCallableExpr(expr, "Plot functions entries", issue)
+    }
+
+    private val VIZ_TONES = listOf(
+        "neutral", "accent", "success", "warning", "danger", "info",
+        "chart-1", "chart-2", "chart-3", "chart-4", "chart-5", "chart-6",
+    )
+    private val VIZ_TONE_ALIASES = setOf(
+        "muted", "default", "primary", "ok", "warn", "err", "error", "foreground",
+        "red", "green", "blue", "yellow", "gold", "orange", "amber", "cyan", "teal",
+        "purple", "violet", "pink", "gray", "grey",
+    )
+    private val VIZ_SHAPES = listOf(
+        "auto", "rect", "round", "pill", "circle", "diamond", "hexagon",
+        "parallelogram", "cylinder", "document", "subroutine", "note", "actor",
+    )
+    private val VIZ_SHAPE_ALIASES = setOf(
+        "rectangle", "process", "box", "rounded", "stadium", "terminal", "start", "end",
+        "decision", "rhombus", "condition", "io", "input", "output", "database", "db",
+        "storage", "doc", "file", "prepare", "module", "function", "person", "user", "comment",
+    )
+    private val VIZ_LINES = listOf("solid", "dashed", "dotted", "thick")
+    private val VIZ_LINE_ALIASES = setOf("dash", "dot", "bold")
+    private val VIZ_ARROWS = listOf("forward", "back", "both", "none")
+    private val VIZ_ARROW_ALIASES = setOf(
+        "->", "-->", "end", "single", "one", "to",
+        "<-", "start", "backward", "from",
+        "<->", "bidirectional", "double", "two",
+        "--", "-", "false", "true",
+    )
+    private val VIZ_DIRECTIONS = listOf("auto", "down", "right", "up", "left")
+    private val VIZ_DIRECTION_ALIASES = setOf("tb", "td", "vertical", "lr", "horizontal", "bt", "rl")
+    private val VIZ_VARIANTS = listOf("soft", "solid", "outline")
+    private val VIZ_SEQUENCE_BLOCKS = listOf("alt", "opt", "loop", "par", "critical", "break", "group")
+    private val VIZ_SEQUENCE_BLOCK_ALIASES = setOf("else", "if", "parallel", "optional")
+    private val VIZ_PLOT_SERIES_MODES = listOf("auto", "line", "points", "both", "step", "bars")
+    private val VIZ_PLOT_FITS = listOf("none", "linear", "quadratic", "exponential", "power")
+    private val VIZ_PLOT_FIT_ALIASES = setOf("exp", "poly2")
+    private val VIZ_PLOT_FORMATS = listOf("auto", "pi", "percent", "sci")
+    private val VIZ_PLOT_FEATURES = listOf("roots", "extrema", "inflections", "intersections", "intercepts", "all")
+    private val VIZ_PLOT_MARKERS = listOf("solid", "open", "cross", "diamond", "square", "none")
+    private val VIZ_PLOT_MARKER_ALIASES = setOf("hollow", "filled", "text")
+    private val NODE_IGNORED_POSITION_KEYS = listOf("x", "y", "width", "height", "left", "top", "position")
+
+    private fun reviewWord(
+        issue: (String, DiagnosticSeverity, String) -> Unit,
+        where: String,
+        value: Any?,
+        allowed: List<String>,
+        aliases: Set<String> = emptySet(),
+    ) {
+        if (value == null || value === DYNAMIC_STATIC || value is Map<*, *> || value is List<*>) return
+        val s = value.toString().trim().lowercase()
+        if (s in allowed || s in aliases) return
+        issue("unknown-style", DiagnosticSeverity.WARNING, "$where \"$value\" is not supported; use ${allowed.joinToString(" | ")}")
+    }
+
+    private fun reviewTone(
+        issue: (String, DiagnosticSeverity, String) -> Unit,
+        where: String,
+        value: Any?,
+    ) {
+        if (value !is String || value.startsWith("#")) return
+        reviewWord(issue, where, value, VIZ_TONES, VIZ_TONE_ALIASES)
+    }
+
+    private fun reviewEdgeStyle(
+        where: String,
+        row: Map<*, *>,
+        issue: (String, DiagnosticSeverity, String) -> Unit,
+    ) {
+        reviewWord(issue, "$where line", row["line"] ?: row["style"], VIZ_LINES, VIZ_LINE_ALIASES)
+        reviewWord(issue, "$where arrow", row["arrow"], VIZ_ARROWS, VIZ_ARROW_ALIASES)
+        reviewTone(issue, "$where tone", row["tone"] ?: row["color"])
+    }
+
+    private fun reviewNodeStyle(
+        tag: String,
+        rows: Any?,
+        issue: (String, DiagnosticSeverity, String) -> Unit,
+    ) {
+        if (rows !is List<*>) return
+        var placed = false
+        for (row in rows) {
+            if (row !is Map<*, *>) continue
+            val where = "<$tag> node \"${row["id"]}\""
+            reviewWord(issue, "$where shape", row["shape"] ?: row["kind"], VIZ_SHAPES, VIZ_SHAPE_ALIASES)
+            reviewWord(issue, "$where variant", row["variant"], VIZ_VARIANTS)
+            reviewTone(issue, "$where tone", row["tone"] ?: row["color"])
+            if (NODE_IGNORED_POSITION_KEYS.any { row[it] != null }) placed = true
+        }
+        if (placed) {
+            issue("ignored-position", DiagnosticSeverity.WARNING, "<$tag> computes positions and sizes itself; x / y / width / height are ignored")
+        }
+    }
+
+    private fun reviewGraphStyle(
+        tag: String,
+        node: RikkaNode.ElementNode,
+        nodes: Any?,
+        edges: Any?,
+        issue: (String, DiagnosticSeverity, String) -> Unit,
+    ) {
+        fun read(name: String): Any? = effectivePropAttr(node, name)?.let { staticAttrValue(it) }
+        reviewWord(issue, "<$tag> direction", read("direction"), VIZ_DIRECTIONS, VIZ_DIRECTION_ALIASES)
+        reviewWord(issue, "<$tag> routing", read("routing"), listOf("auto", "orthogonal", "curved"))
+        reviewNodeStyle(tag, nodes, issue)
+        if (nodes is List<*>) {
+            for (row in nodes) {
+                if (row is Map<*, *> && row["parent"] != null) {
+                    reviewEdgeStyle(
+                        "<$tag> node \"${row["id"]}\"",
+                        mapOf("line" to row["line"], "arrow" to row["arrow"]),
+                        issue,
+                    )
+                }
+            }
+        }
+        if (edges is List<*>) {
+            edges.forEachIndexed { i, row ->
+                if (row is Map<*, *>) reviewEdgeStyle("<$tag> edge ${i + 1}", row, issue)
+            }
+        }
+        val groups = read("groups")
+        if (groups is List<*>) {
+            for (g in groups) {
+                if (g !is Map<*, *>) continue
+                val gId = g["id"]
+                reviewTone(issue, "<$tag> group \"$gId\" tone", g["tone"])
+                if (gId != null && gId !== DYNAMIC_STATIC && nodes is List<*> &&
+                    nodes.none { n -> n is Map<*, *> && (n["group"] == gId || n["group"] === DYNAMIC_STATIC) }
+                ) {
+                    issue("unused-group", DiagnosticSeverity.WARNING, "<$tag> group \"$gId\" has no nodes; set group on its members")
+                }
+            }
+        }
+    }
+
+    private fun validateSequenceMessages(
+        value: Any?,
+        ids: Set<String>?,
+        issue: (String, DiagnosticSeverity, String) -> Unit,
+    ) {
+        if (value === DYNAMIC_STATIC || value !is List<*>) {
+            validateDiagramEdgeList("Sequence", "messages", value, ids, requireNonEmpty = true, issue = issue)
+            return
+        }
+        val flat = mutableListOf<Any?>()
+        fun walk(rows: List<*>, depth: Int) {
+            for (row in rows) {
+                if (row is Map<*, *> && row["block"] != null) {
+                    reviewWord(issue, "<Sequence> block", row["block"], VIZ_SEQUENCE_BLOCKS, VIZ_SEQUENCE_BLOCK_ALIASES)
+                    reviewTone(issue, "<Sequence> block tone", row["tone"])
+                    if (depth >= 4) {
+                        issue("too-many", DiagnosticSeverity.ERROR, "<Sequence> blocks can nest at most 4 levels")
+                        continue
+                    }
+                    val branchesVal = row["branches"]
+                    val hasBranches = branchesVal != null && branchesVal != false
+                    val parts: List<Any?> = if (branchesVal is List<*>) branchesVal else listOf(row)
+                    for (part in parts) {
+                        if (part === DYNAMIC_STATIC || branchesVal === DYNAMIC_STATIC) continue
+                        if (part !is Map<*, *> || part["messages"] == null) {
+                            issue(
+                                "missing-prop",
+                                DiagnosticSeverity.ERROR,
+                                "<Sequence> ${row["block"]} block needs messages" + if (hasBranches) " in every branch" else " or branches",
+                            )
+                        } else {
+                            val msgs = part["messages"]
+                            if (msgs is List<*>) {
+                                val hasActive = msgs.any { m -> m === DYNAMIC_STATIC || m !is Map<*, *> || m["divider"] == null }
+                                if (!hasActive) {
+                                    issue("empty-block", DiagnosticSeverity.WARNING, "<Sequence> ${row["block"]} block has no messages or notes")
+                                }
+                                walk(msgs, depth + 1)
+                            } else if (msgs !== DYNAMIC_STATIC) {
+                                issue("wrong-type", DiagnosticSeverity.ERROR, "<Sequence> block messages must be a list")
+                            }
+                        }
+                    }
+                } else if (row is Map<*, *> && row["note"] != null) {
+                    reviewTone(issue, "<Sequence> note tone", row["tone"])
+                    val overVal = row["over"]
+                    val overList = when {
+                        overVal is List<*> -> overVal
+                        overVal == null -> emptyList()
+                        else -> listOf(overVal)
+                    }
+                    for (id in overList) {
+                        if (id !== DYNAMIC_STATIC && ids != null && diagramScalarText(id) !in ids) {
+                            issue("unknown-value", DiagnosticSeverity.ERROR, "<Sequence> note references unknown participant \"$id\"")
+                        }
+                    }
+                } else if (!(row is Map<*, *> && row["divider"] != null)) {
+                    flat.add(row)
+                }
+            }
+        }
+        walk(value, 0)
+        validateDiagramEdgeList("Sequence", "messages", flat, ids, requireNonEmpty = true, issue = issue)
+        flat.forEachIndexed { i, row ->
+            if (row !is Map<*, *>) return@forEachIndexed
+            reviewEdgeStyle("<Sequence> message ${i + 1}", row, issue)
+            reviewWord(issue, "<Sequence> message ${i + 1} kind", row["kind"], listOf("call", "return", "async", "lost"))
+        }
+    }
+
+    private fun validatePlotSeries(
+        value: Any?,
+        issue: (String, DiagnosticSeverity, String) -> Unit,
+    ) {
+        if (value === DYNAMIC_STATIC) return
+        if (value !is List<*> || value.isEmpty()) {
+            issue("wrong-type", DiagnosticSeverity.ERROR, "Plot series must be a non-empty list of { data, label } objects")
+            return
+        }
+        if (value.size > 6) issue("too-many", DiagnosticSeverity.ERROR, "Plot supports at most 6 series")
+        value.forEachIndexed { i, row ->
+            if (row === DYNAMIC_STATIC) return@forEachIndexed
+            if (row !is Map<*, *> || row["data"] == null) {
+                issue("missing-prop", DiagnosticSeverity.ERROR, "Plot series ${i + 1} needs data")
+                return@forEachIndexed
+            }
+            val dataVal = row["data"]
+            if (dataVal !== DYNAMIC_STATIC) {
+                if (dataVal !is List<*>) {
+                    issue("wrong-type", DiagnosticSeverity.ERROR, "Plot series ${i + 1} data must be a list of points")
+                } else {
+                    dataVal.take(1024).forEachIndexed { k, pt ->
+                        if (pt !== DYNAMIC_STATIC) validatePlotPoint(pt, k, issue)
+                    }
+                }
+            }
+            reviewWord(issue, "Plot series ${i + 1} mode", row["mode"], VIZ_PLOT_SERIES_MODES)
+            reviewWord(issue, "Plot series ${i + 1} fit", row["fit"], VIZ_PLOT_FITS, VIZ_PLOT_FIT_ALIASES)
+            reviewTone(issue, "Plot series ${i + 1} tone", row["tone"])
+        }
+    }
+
+    private fun reviewPlotStyle(
+        node: RikkaNode.ElementNode,
+        issue: (String, DiagnosticSeverity, String) -> Unit,
+    ) {
+        fun read(name: String): Any? = effectivePropAttr(node, name)?.let { staticAttrValue(it) }
+        reviewWord(issue, "Plot grid", read("grid"), listOf("both", "x", "y", "minor", "none"), setOf("true", "false", "major", "off"))
+        reviewWord(issue, "Plot axes", read("axes"), listOf("auto", "box", "cross", "none"))
+        reviewWord(issue, "Plot legend", read("legend"), listOf("auto", "inline", "below", "none"), setOf("true", "false", "bottom"))
+        reviewWord(issue, "Plot aspect", read("aspect"), listOf("auto", "equal"))
+        val asympt = read("asymptotes")
+        if (asympt is String) reviewWord(issue, "Plot asymptotes", asympt, listOf("auto", "none"))
+        for (axis in listOf("xAxis", "yAxis")) {
+            val v = read(axis)
+            if (v != null && v !== DYNAMIC_STATIC && v !is Map<*, *>) {
+                issue("wrong-type", DiagnosticSeverity.ERROR, "Plot $axis must be an object such as { label, unit }")
+            } else if (v is Map<*, *>) {
+                reviewWord(issue, "Plot $axis scale", v["scale"], listOf("linear", "log"))
+                reviewWord(issue, "Plot $axis format", v["format"], VIZ_PLOT_FORMATS)
+                val lo = (v["min"] as? Number)?.toDouble()?.takeIf { it.isFinite() }
+                val hi = (v["max"] as? Number)?.toDouble()?.takeIf { it.isFinite() }
+                if (lo != null && hi != null && lo >= hi) {
+                    issue("invalid-range", DiagnosticSeverity.ERROR, "Plot $axis min must be less than max")
+                }
+                if ((v["scale"] as? String)?.trim()?.lowercase() == "log" &&
+                    ((lo != null && lo <= 0.0) || (hi != null && hi <= 0.0))
+                ) {
+                    issue("invalid-range", DiagnosticSeverity.WARNING, "Plot $axis log scale requires positive bounds; non-positive bounds will be adjusted")
+                }
+            }
+        }
+        val features = read("features")
+        val featureList = if (features is List<*>) features else listOf(features)
+        for (f in featureList) reviewWord(issue, "Plot feature", f, VIZ_PLOT_FEATURES)
+        for (name in listOf("points", "areas", "bands", "lines")) {
+            val v = read(name)
+            if (v != null && v !== DYNAMIC_STATIC && v !is List<*>) {
+                issue("wrong-type", DiagnosticSeverity.ERROR, "Plot $name must be a list of objects")
+            } else if (v is List<*>) {
+                v.forEachIndexed { i, row ->
+                    if (row !is Map<*, *>) return@forEachIndexed
+                    reviewTone(issue, "Plot $name ${i + 1} tone", row["tone"] ?: row["color"])
+                    if (name == "points") {
+                        reviewWord(issue, "Plot point ${i + 1} marker", row["marker"] ?: row["style"], VIZ_PLOT_MARKERS, VIZ_PLOT_MARKER_ALIASES)
+                    }
+                    if (name == "areas") {
+                        reviewWord(issue, "Plot area ${i + 1} pattern", row["pattern"], listOf("solid", "hatch"))
+                    }
+                    if (name == "lines") {
+                        reviewWord(issue, "Plot line ${i + 1} line", row["line"], VIZ_LINES, VIZ_LINE_ALIASES)
+                    }
+                }
+            }
+        }
     }
 
     private fun validatePlotFunctions(
@@ -1012,8 +1563,8 @@ internal object RikkaUiChecker {
                 issue("missing-prop", DiagnosticSeverity.ERROR, "Plot functions must contain at least one function")
                 return 0
             }
-            if (expr.items.size > 4) {
-                issue("too-many", DiagnosticSeverity.ERROR, "Plot supports at most 4 functions")
+            if (expr.items.size > 6) {
+                issue("too-many", DiagnosticSeverity.ERROR, "Plot supports at most 6 functions")
             }
             if (expr.items.any { it is RikkaArg.Spread }) return null
             var dynamic = false
@@ -1038,8 +1589,8 @@ internal object RikkaUiChecker {
             issue("missing-prop", DiagnosticSeverity.ERROR, "Plot functions must contain at least one function")
             return 0
         }
-        if (static.size > 4) {
-            issue("too-many", DiagnosticSeverity.ERROR, "Plot supports at most 4 functions")
+        if (static.size > 6) {
+            issue("too-many", DiagnosticSeverity.ERROR, "Plot supports at most 6 functions")
         }
         return 0
     }
@@ -1392,6 +1943,18 @@ internal object RikkaUiChecker {
                         },
                         issue = issue,
                     )
+                    for (index in 0 until inspect) {
+                        val arg = items[index] as? RikkaArg.Value ?: continue
+                        val obj = arg.expr as? RikkaExpr.ObjectLit ?: continue
+                        for (prop in obj.props) {
+                            if (prop !is RikkaObjProp.Prop || prop.computed) continue
+                            if (prop.key == "format") {
+                                validatePlotCallableExpr(prop.value, "DataTable column format", issue)
+                            } else if (prop.key == "color" && prop.value is RikkaExpr.Arrow) {
+                                validatePlotCallableExpr(prop.value, "DataTable column color", issue)
+                            }
+                        }
+                    }
                 }
                 is StaticListProbe.Values -> {
                     val values = columnsProbe.values

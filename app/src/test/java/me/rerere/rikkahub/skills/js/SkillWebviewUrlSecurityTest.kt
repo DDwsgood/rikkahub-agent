@@ -38,7 +38,7 @@ class SkillWebviewUrlSecurityTest {
     fun `relative webview path is rewritten to per-skill virtual origin`() {
         val resolved = resolveSkillWebviewUrl("../assets/ui.html?v=123", scriptFile, skillDir)
 
-        val host = JsSkillRunner.skillOriginHost("demo")
+        val host = skillOriginHost("demo")
         assertEquals("https://$host/skill/assets/ui.html?v=123", resolved)
         assertFalse(resolved!!.startsWith("file:", ignoreCase = true))
     }
@@ -55,7 +55,7 @@ class SkillWebviewUrlSecurityTest {
         val url = "file://${insideAsset.absolutePath}?v=2"
         val resolved = resolveSkillWebviewUrl(url, scriptFile, skillDir)
 
-        val host = JsSkillRunner.skillOriginHost("demo")
+        val host = skillOriginHost("demo")
         assertEquals("https://$host/skill/assets/ui.html?v=2", resolved)
     }
 
@@ -86,7 +86,7 @@ class SkillWebviewUrlSecurityTest {
 
     @Test
     fun `virtual skill url resolves back to owning skill directory`() {
-        val host = JsSkillRunner.skillOriginHost("demo")
+        val host = skillOriginHost("demo")
         val url = "https://$host/skill/assets/ui.html?x=1"
 
         val target = resolveSkillWebviewAssetTarget(skillsRoot, url)
@@ -99,10 +99,10 @@ class SkillWebviewUrlSecurityTest {
 
     @Test
     fun `virtual skill url rejects unknown hosts wrong paths and traversal`() {
-        val unknownHost = JsSkillRunner.skillOriginHost("missing-skill")
+        val unknownHost = skillOriginHost("missing-skill")
         assertNull(resolveSkillWebviewAssetTarget(skillsRoot, "https://$unknownHost/skill/index.html"))
 
-        val host = JsSkillRunner.skillOriginHost("demo")
+        val host = skillOriginHost("demo")
         assertNull(resolveSkillWebviewAssetTarget(skillsRoot, "https://$host/other/index.html"))
         assertNull(resolveSkillWebviewAssetTarget(skillsRoot, "https://$host/skill/../secret.txt"))
         assertNull(resolveSkillWebviewAssetTarget(skillsRoot, "http://$host/skill/assets/ui.html"))
@@ -111,7 +111,7 @@ class SkillWebviewUrlSecurityTest {
 
     @Test
     fun `skill webview card validation rejects file and dangerous schemes but allows remote and virtual urls`() {
-        val host = JsSkillRunner.skillOriginHost("demo")
+        val host = skillOriginHost("demo")
         assertTrue(isAllowedSkillWebviewUrl("https://$host/skill/assets/ui.html?v=1"))
         assertTrue(isAllowedSkillWebviewUrl("https://maps.google.com/maps?q=x&output=embed"))
         assertTrue(isAllowedSkillWebviewUrl("http://example.com/page"))
@@ -129,7 +129,7 @@ class SkillWebviewUrlSecurityTest {
 
     @Test
     fun `skill asset url helper distinguishes virtual assets from ordinary urls`() {
-        val host = JsSkillRunner.skillOriginHost("demo")
+        val host = skillOriginHost("demo")
         assertTrue(isSkillWebviewAssetUrl("https://$host/skill/assets/ui.html"))
         assertFalse(isSkillWebviewAssetUrl("https://example.com/assets/ui.html"))
         assertFalse(isSkillWebviewAssetUrl("https://$host/other/ui.html"))

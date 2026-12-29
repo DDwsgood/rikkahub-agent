@@ -74,7 +74,23 @@ internal class RikkaUiSurface(
     private val persistedScopes = LinkedHashMap<RikkaPersistKey, MutableSet<String>>()
     private val loadedPersistKeys = HashMap<RikkaPersistKey, Map<String, Any?>>()
     private var handlerScope: RikkaUiExpr.RikkaScope? = null
+    private var activeHandlerDepth = 0
     private val initialMemorySnapshot: Map<String, Any?> = initialSnapshot.orEmpty()
+    private val runtimeWarningSet = LinkedHashSet<String>()
+
+    /** Bounded, deduplicated snapshot of non-fatal runtime warnings emitted by controls or expressions. */
+    val runtimeWarnings: List<String>
+        get() = synchronized(runtimeWarningSet) { runtimeWarningSet.toList() }
+
+    fun warnRuntime(message: String) {
+        val trimmed = message.trim()
+        if (trimmed.isEmpty()) return
+        synchronized(runtimeWarningSet) {
+            if (runtimeWarningSet.size < 32) {
+                runtimeWarningSet.add(trimmed)
+            }
+        }
+    }
 
     var queries: List<RikkaQueryDecl> = emptyList()
         private set
@@ -200,6 +216,9 @@ internal class RikkaUiSurface(
         override val functions: Map<String, Any?> = builtins
         override val actions: Map<String, RikkaUiExpr.SafeCallable>
             get() = if (currentOrigin == RikkaHandlerOrigin.TIMER_SYSTEM) timerActions else actionBuiltins
+        override fun warn(message: String) {
+            warnRuntime(message)
+        }
     }
 
     private val timerActions = actionBuiltins.mapValues { (name, action) ->
@@ -460,6 +479,16 @@ internal class RikkaUiSurface(
         }
     }
 
+    fun makeTemplateHandler(
+        expr: RikkaExpr,
+        callerScope: RikkaUiExpr.RikkaScope,
+    ): RikkaUiExpr.TemplateActionHandler = RikkaUiExpr.TemplateActionHandler { args ->
+        if (activeHandlerDepth <= 0) return@TemplateActionHandler null
+        val ev = args.firstOrNull()
+        runHandler(expr, callerScope, ev, currentOrigin, currentCardExport)
+        null
+    }
+
     fun runHandler(
         expr: RikkaExpr,
         scope: RikkaUiExpr.RikkaScope = rootScope,
@@ -473,6 +502,7 @@ internal class RikkaUiSurface(
         val previousExport = currentCardExport
         currentCardExport = exportPng
         currentOrigin = origin
+        activeHandlerDepth++
         try {
             if (expr is RikkaExpr.Arrow) {
                 RikkaUiExpr.runAction(expr, scope, host, eventValue)
@@ -480,11 +510,12 @@ internal class RikkaUiSurface(
                 val local = scope.child()
                 local.declare("\$value", eventValue)
                 local.declare("\$event", mapOf("value" to eventValue))
-                RikkaUiExpr.runAction(expr, local, host)
+                RikkaUiExpr.runAction(expr, local, host, eventValue)
             }
         } catch (_: Throwable) {
             // Isolate action errors gracefully so UI never crashes
         } finally {
+            activeHandlerDepth--
             currentOrigin = prevOrigin
             handlerScope = previousScope
             currentCardExport = previousExport

@@ -11,10 +11,11 @@ import org.junit.Test
  * "echo reboot", "grep mkfs in logs"). These are the patterns Always-Allow CANNOT override.
  */
 class HardlineCommandGuardTest {
-    @Test fun `temporary task shell keeps workspace shell protections`() {
+    @Test fun `shared worker shell keeps hardline checks without blocking literal mount names`() {
         val args = """{"command":"rm -rf /"}"""
-        org.junit.Assert.assertNotNull(HardlineCommandGuard.checkTool(SCRATCH_SHELL, args))
-        org.junit.Assert.assertTrue(resolveWorkspaceToolApproval(SCRATCH_SHELL))
+        org.junit.Assert.assertNotNull(HardlineCommandGuard.checkTool("workspace_shell", args))
+        assertNull(HardlineCommandGuard.checkTool("workspace_shell", """{"command":"printf '/workspace /sdcard'"}"""))
+        org.junit.Assert.assertTrue(resolveWorkspaceToolApproval("workspace_shell"))
     }
 
 
@@ -459,9 +460,7 @@ class HardlineCommandGuardTest {
     }
 
     // -----------------------------------------------------------------------
-    // workspace_shell / workspace_run_background: the proot rootfs is disposable,
-    // but bind mounts (/workspace, /skills, /tool_outputs, /upload) are real app
-    // dirs — the shell floor must still apply to the command string.
+    // Both worker modes share the installed rootfs and app mounts.
     // -----------------------------------------------------------------------
 
     @Test fun `workspace shell rm -rf root is blocked`() {

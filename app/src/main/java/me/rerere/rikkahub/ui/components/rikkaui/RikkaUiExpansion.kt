@@ -89,8 +89,36 @@ internal class RikkaUiExpansion(private val surface: RikkaUiSurface) {
                         props?.value?.toString()?.split(Regex("""[\s,]+"""))?.filter { it.isNotBlank() }
                             ?.forEach { inner.declare(it.removeSuffix("?"), null) }
                         for (attr in node.attrs) {
-                            if (attr.name != "..." && ':' !in attr.name) {
-                                inner.declare(attr.name, surface.evalAttr(attr.value, scope))
+                            if (attr.name == "...") continue
+                            when {
+                                attr.name.startsWith("bind:") -> {
+                                    val propName = attr.name.removePrefix("bind:")
+                                    if (propName.isNotEmpty()) {
+                                        val value = surface.evalAttr(attr.value, scope)
+                                        val expr = (attr.value as? RikkaAttrValue.ExprVal)?.expr
+                                        val alias = if (expr is RikkaExpr.Ident || expr is RikkaExpr.Member) {
+                                            RikkaUiExpr.Alias(scope, expr)
+                                        } else null
+                                        inner.declare(propName, value, alias)
+                                    }
+                                }
+                                attr.name.startsWith("on:") -> {
+                                    val ev = attr.name.removePrefix("on:")
+                                    val expr = (attr.value as? RikkaAttrValue.ExprVal)?.expr
+                                    if (ev.isNotEmpty() && expr != null) {
+                                        val camel = "on" + ev.replaceFirstChar { it.uppercaseChar() }
+                                        inner.declare(camel, surface.makeTemplateHandler(expr, scope))
+                                    }
+                                }
+                                attr.name.length > 2 && attr.name.startsWith("on") && attr.name[2].isUpperCase() -> {
+                                    val expr = (attr.value as? RikkaAttrValue.ExprVal)?.expr
+                                    if (expr != null) {
+                                        inner.declare(attr.name, surface.makeTemplateHandler(expr, scope))
+                                    }
+                                }
+                                ':' !in attr.name -> {
+                                    inner.declare(attr.name, surface.evalAttr(attr.value, scope))
+                                }
                             }
                         }
                         val path = "$instance/${node.pos}"

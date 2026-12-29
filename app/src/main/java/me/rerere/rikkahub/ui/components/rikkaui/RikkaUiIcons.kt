@@ -187,6 +187,7 @@ internal object RikkaUiIcons {
         "plus" -> Lucide.Plus
         "minus" -> Lucide.Minus
         "rotate-ccw" -> Lucide.RotateCcw
+        "rotate-cw" -> Lucide.RotateCw
         "refresh-cw" -> Lucide.RefreshCw
         "play" -> Lucide.Play
         "pause" -> Lucide.Pause
@@ -369,7 +370,12 @@ internal object RikkaUiIcons {
         } else if (RikkaUiColorIcons.hasColorIcon(canonical)) {
             RikkaUiColorIcons.ColorIcon(canonicalName = canonical, size = size, modifier = modifier)
         } else {
-            Spacer(modifier = modifier.size(size))
+            Icon(
+                imageVector = Lucide.CirclePlus,
+                contentDescription = contentDescription,
+                tint = (tint ?: LocalContentColor.current).copy(alpha = 0.72f),
+                modifier = modifier.size(size),
+            )
         }
     }
 }

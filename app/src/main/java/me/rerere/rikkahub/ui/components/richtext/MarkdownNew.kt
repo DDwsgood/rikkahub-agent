@@ -448,12 +448,14 @@ private fun HtmlParagraphInlineText(
         text to contents
     }
 
+    val reveal = rememberStreamingReveal()
     Text(
         text = annotatedString,
         inlineContent = inlineContents,
         softWrap = true,
         overflow = TextOverflow.Visible,
-        modifier = modifier,
+        modifier = modifier.then(reveal?.modifier ?: Modifier),
+        onTextLayout = reveal?.onLayout ?: {},
         style = textStyle.copy(
             lineHeight = if (hasInlineMath && enableLatexRendering)
                 TextUnit.Unspecified
@@ -674,10 +676,12 @@ private fun HtmlTable(element: Element, onClickCitation: (String) -> Unit) {
         @Composable {
             if (col < headerElements.size) {
                 HtmlStyledElement(element = headerElements[col]) {
-                    HtmlInlineGroup(
-                        nodes = headerElements[col].childNodes(),
-                        onClickCitation = onClickCitation,
-                    )
+                    androidx.compose.runtime.CompositionLocalProvider(LocalRevealColumn provides col) {
+                        HtmlInlineGroup(
+                            nodes = headerElements[col].childNodes(),
+                            onClickCitation = onClickCitation,
+                        )
+                    }
                 }
             }
         }
@@ -690,10 +694,12 @@ private fun HtmlTable(element: Element, onClickCitation: (String) -> Unit) {
             @Composable {
                 if (col < cellElements.size) {
                     HtmlStyledElement(element = cellElements[col]) {
-                        HtmlInlineGroup(
-                            nodes = cellElements[col].childNodes(),
-                            onClickCitation = onClickCitation,
-                        )
+                        androidx.compose.runtime.CompositionLocalProvider(LocalRevealColumn provides col) {
+                            HtmlInlineGroup(
+                                nodes = cellElements[col].childNodes(),
+                                onClickCitation = onClickCitation,
+                            )
+                        }
                     }
                 }
             }
@@ -893,8 +899,11 @@ private fun HtmlInlineGroupText(
     }
 
     if (annotatedString.isNotEmpty()) {
+        val reveal = rememberStreamingReveal()
         Text(
             text = annotatedString,
+            modifier = reveal?.modifier ?: Modifier,
+            onTextLayout = reveal?.onLayout ?: {},
             inlineContent = inlineContents,
             style = LocalTextStyle.current.copy(
                 lineHeight = if (hasInlineMath && enableLatexRendering)

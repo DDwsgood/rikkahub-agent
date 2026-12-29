@@ -36,7 +36,6 @@ import me.rerere.workspace.WorkspaceFileEntry
 import me.rerere.workspace.WorkspaceManager
 import me.rerere.workspace.WorkspaceSdcard
 import me.rerere.workspace.WorkspaceSdcardMode
-import me.rerere.workspace.WorkspaceShellSecurityException
 import me.rerere.workspace.WorkspaceShellStatus
 import me.rerere.workspace.WorkspaceStorageArea
 import me.rerere.workspace.WorkspaceTreeResult
@@ -558,9 +557,12 @@ class WorkspaceRepository(
                 val isAlpine = rootfsHas("sbin/apk") || rootfsHas("usr/bin/apk") || rootfsHas("etc/alpine-release")
                 val isDebianLike = rootfsHas("usr/bin/apt-get") || rootfsHas("bin/apt-get")
 
-                val missingAuto = probe.missingTools.filterNot { it in CoreToolchainSpec.MANUAL_ONLY_BINARIES }
+                val aliases = CoreToolchainSpec.COMMAND_ALIASES.filterKeys { it in probe.missingTools }
+                val missingAuto = probe.missingTools.filterNot {
+                    it in CoreToolchainSpec.MANUAL_ONLY_BINARIES || it in aliases
+                }
                 val needsUv = "uv" in probe.missingTools
-                if (missingAuto.isEmpty() && !needsUv) {
+                if (missingAuto.isEmpty() && aliases.isEmpty() && !needsUv) {
                     return@runCatching "常用工具均已就绪"
                 }
 
@@ -593,6 +595,15 @@ class WorkspaceRepository(
                     if (res.exitCode != 0) {
                         error("安装失败 (exit=${res.exitCode}): ${res.stderr.ifBlank { res.stdout }.take(400)}")
                     }
+                }
+
+                if (aliases.isNotEmpty()) {
+                    val linkCommands = aliases.entries.joinToString(" && ") { (alias, binary) ->
+                        "(command -v $alias >/dev/null 2>&1 || " +
+                            "(target=\$(command -v $binary) && mkdir -p /usr/local/bin && ln -s \"\$target\" /usr/local/bin/$alias))"
+                    }
+                    val result = executeCommand(id, linkCommands, "", 30_000L)
+                    check(result.exitCode == 0) { "安装 Python 命令别名失败：${result.stderr.take(400)}" }
                 }
 
                 // Install `uv` even when it is the ONLY missing utility; try official apk first on Alpine,
@@ -976,23 +987,24 @@ class WorkspaceRepository(
         }
     }
 
-    /**
-     * Exports a `/workspace/...` file to Android's public Downloads folder. Enforces lexical
-     * normalization and containment inside `/workspace/` so rootfs or other bind mounts cannot
-     * be exported via this path.
-     */
+    /** Export only from the volume selected by the live workspace grant. */
     suspend fun exportWorkspacePathToDownloads(
         id: String,
         rootfsPath: String,
         customFileName: String? = null,
+        sharedWorker: Boolean = false,
     ): ExportedDownloadResult = withContext(Dispatchers.IO) {
         val normalized = WorkspacePublicExport.normalizeRootfsPath(rootfsPath)
-        require(normalized.startsWith("${WorkspaceManager.ROOTFS_WORKSPACE_DIR}/")) {
-            "Path must be a file inside /workspace/: $rootfsPath"
-        }
-        val relPath = normalized.removePrefix("${WorkspaceManager.ROOTFS_WORKSPACE_DIR}/")
-        require(relPath.isNotBlank()) { "Cannot export the /workspace directory itself" }
-        exportFileToDownloads(id, WorkspaceStorageArea.FILES, relPath, customFileName)
+        val base = if (sharedWorker) "/tmp" else WorkspaceManager.ROOTFS_WORKSPACE_DIR
+        require(normalized.startsWith("$base/")) { "Path must be a file inside $base/: $rootfsPath" }
+        val ctx = requireNotNull(context) { "Android context is required for Downloads export" }
+        val workspace = dao.getById(id) ?: error("Workspace not found: $id")
+        manager.ensureWorkspace(workspace.root)
+        WorkspacePublicExport.exportToDownloads(
+            context = ctx,
+            workspaceName = workspace.name,
+            fileName = customFileName?.takeIf { it.isNotBlank() } ?: normalized.substringAfterLast('/'),
+        ) { out -> manager.exportRootfsFile(workspace.root, normalized, out) }
     }
 
     /** 按 Rootfs 内绝对路径递归列出目录树, 支持 /workspace、bind mount 与 Rootfs 内部路径 */
@@ -1052,6 +1064,7 @@ class WorkspaceRepository(
         cwd: String = "",
         timeoutMillis: Long = WorkspaceManager.DEFAULT_COMMAND_TIMEOUT_MS,
         stdin: ByteArray? = null,
+        sharedWorker: Boolean = false,
     ): WorkspaceCommandResult {
         // Bail out before entering NonCancellable if caller is already cancelled.
         currentCoroutineContext().ensureActive()
@@ -1067,7 +1080,9 @@ class WorkspaceRepository(
                 withContext(NonCancellable + Dispatchers.IO) {
                     mountLockFor(id).withLock {
                         val workspace = dao.getById(id) ?: error("Workspace not found: $id")
-                        val effectiveSdcardMode = effectiveProotSdcardMode(effectiveSdcardMode(workspace))
+                        if (sharedWorker) check(workspace.shellStatus == WorkspaceShellStatus.READY.name) { "Workspace is not ready" }
+                        val effectiveSdcardMode = if (sharedWorker) WorkspaceSdcardMode.NONE
+                            else effectiveProotSdcardMode(effectiveSdcardMode(workspace))
                         val extra = extraBindMountsFor(workspace)
                         manager.ensureWorkspace(workspace.root)
                         tracked = manager.startTrackedForegroundCommand(
@@ -1079,6 +1094,7 @@ class WorkspaceRepository(
                             sdcardMode = effectiveSdcardMode,
                             extraBindMounts = extra,
                             shellCompatibilityMode = workspace.shellCompatibilityMode,
+                            sharedWorker = sharedWorker,
                         )
                     }
                 }
@@ -1118,11 +1134,9 @@ class WorkspaceRepository(
 
     /**
      * Returns the bound workspace's installed PRoot rootfs directory when the workspace is
-     * READY and its rootfs still contains a usable `/bin/sh`; otherwise null. Used by the
-     * task scratch shell to reuse the workspace toolchain rootfs without installing a second
-     * raw Alpine image.
+     * READY and its rootfs still contains a usable `/bin/sh`; otherwise null.
      */
-    suspend fun scratchWorkspaceRootfsDir(id: String): File? = withContext(Dispatchers.IO) {
+    suspend fun readyRootfsDir(id: String): File? = withContext(Dispatchers.IO) {
         val workspace = dao.getById(id) ?: return@withContext null
         if (workspace.shellStatus != WorkspaceShellStatus.READY.name) return@withContext null
         runCatching {
@@ -1131,99 +1145,11 @@ class WorkspaceRepository(
         }.getOrNull()
     }
 
-    /**
-     * Runs a foreground restricted command inside the bound workspace's installed PRoot rootfs
-     * WITHOUT mounting `<workspace>/files` (`/workspace`), default workspace bind mounts, or
-     * `/sdcard` — only the caller-supplied [bindMounts] (task-private writable dirs + deny
-     * targets) and the task-private [guestTempDir] `/tmp` are exposed. Registered through the
-     * shared manager lifecycle lock so workspace rootfs reinstall/deletion tears down running
-     * restricted commands atomically, and serialized with mount-policy changes under
-     * `mountLockFor(id)`.
-     */
-    suspend fun executeRestrictedCommand(
-        id: String,
-        command: String,
-        guestTempDir: File,
-        prootTempDir: File,
-        bindMounts: List<WorkspaceBindMount>,
-        timeoutMillis: Long = WorkspaceManager.DEFAULT_COMMAND_TIMEOUT_MS,
-        shellCompatibilityMode: Boolean = false,
-        allowedSourceRoot: File? = null,
-    ): WorkspaceCommandResult {
-        currentCoroutineContext().ensureActive()
-        var tracked: WorkspaceManager.TrackedForegroundCommand? = null
-        return try {
-            try {
-                withContext(NonCancellable + Dispatchers.IO) {
-                    mountLockFor(id).withLock {
-                        val workspace = dao.getById(id) ?: error("Workspace not found: $id")
-                        if (workspace.shellStatus != WorkspaceShellStatus.READY.name) {
-                            error("Workspace rootfs is not READY for workspace: $id")
-                        }
-                        if (!manager.hasRootfs(workspace.root)) {
-                            error("Workspace rootfs is not installed for workspace: $id")
-                        }
-                        // Do NOT patch the shared workspace rootfs here: the caller overlays and
-                        // patches a task-private /etc copy so scratch cannot mutate workspace DNS
-                        // or config files (ProotShellRunner also skips shared-rootfs patching for
-                        // restricted contexts).
-                        tracked = manager.startTrackedRestrictedCommand(
-                            root = workspace.root,
-                            command = command,
-                            guestTempDir = guestTempDir,
-                            prootTempDir = prootTempDir,
-                            bindMounts = bindMounts,
-                            timeoutMillis = timeoutMillis,
-                            shellCompatibilityMode = shellCompatibilityMode,
-                            allowedSourceRoot = allowedSourceRoot,
-                        )
-                    }
-                }
-            } catch (e: WorkspaceShellSecurityException) {
-                return WorkspaceCommandResult(
-                    exitCode = 126,
-                    stdout = "",
-                    stderr = e.message ?: "Restricted shell refused to start",
-                )
-            } catch (e: IllegalStateException) {
-                val msg = e.message.orEmpty()
-                if (
-                    msg.startsWith("Rootfs is not installed") ||
-                    msg.startsWith("Workspace rootfs is not READY") ||
-                    msg.startsWith("Workspace rootfs is not installed") ||
-                    msg.startsWith("proot executable not found") ||
-                    msg.startsWith("proot loader not found")
-                ) {
-                    return WorkspaceCommandResult(exitCode = 127, stdout = "", stderr = msg)
-                }
-                throw e
-            }
-            val launched = checkNotNull(tracked) { "Restricted command failed to initialize" }
-            runInterruptible(Dispatchers.IO) {
-                launched.process.readResult(
-                    timeoutMillis = timeoutMillis,
-                    stdin = null,
-                    maxStdoutBytes = me.rerere.rikkahub.data.preferences.TermuxRuntime.maxStdoutBytes,
-                    maxStderrBytes = me.rerere.rikkahub.data.preferences.TermuxRuntime.maxStderrBytes,
-                )
-            }
-        } finally {
-            val launched = tracked
-            if (launched != null) {
-                withContext(NonCancellable + Dispatchers.IO) {
-                    manager.finishTrackedForegroundCommand(launched)
-                    if (launched.process.isAlive) {
-                        runCatching { terminateProcessTree(launched.process) }
-                    }
-                }
-            }
-        }
-    }
-
     suspend fun startBackground(
         id: String,
         command: String,
         cwd: String = "",
+        sharedWorker: Boolean = false,
     ): BackgroundStatus {
         // Hold the workspace mount lifecycle lock across snapshot + process launch/registration
         // so a concurrent /shared disable or /sdcard downgrade can never miss a newly launched
@@ -1232,7 +1158,9 @@ class WorkspaceRepository(
         return withContext(NonCancellable + Dispatchers.IO) {
             mountLockFor(id).withLock {
                 val workspace = dao.getById(id) ?: error("Workspace not found: $id")
-                val effectiveSdcardMode = effectiveProotSdcardMode(effectiveSdcardMode(workspace))
+                if (sharedWorker) check(workspace.shellStatus == WorkspaceShellStatus.READY.name) { "Workspace is not ready" }
+                val effectiveSdcardMode = if (sharedWorker) WorkspaceSdcardMode.NONE
+                    else effectiveProotSdcardMode(effectiveSdcardMode(workspace))
                 val extra = extraBindMountsFor(workspace)
                 manager.ensureWorkspace(workspace.root)
                 manager.startBackground(
@@ -1242,6 +1170,7 @@ class WorkspaceRepository(
                     sdcardMode = effectiveSdcardMode,
                     extraBindMounts = extra,
                     shellCompatibilityMode = workspace.shellCompatibilityMode,
+                    sharedWorker = sharedWorker,
                 )
             }
         }
@@ -1448,7 +1377,7 @@ internal fun shouldTeardownWorkspaceForRevokedSharedAccess(
  * In-memory sink that enforces [maxBytes] while [WorkspaceSafeFiles.exportFileNoFollow] streams
  * into it. `close()` is intentionally a no-op because the exporter closes the sink via `use`.
  */
-private class BoundedByteArrayOutputStream(
+internal class BoundedByteArrayOutputStream(
     private val maxBytes: Long,
     private val displayPath: String,
 ) : OutputStream() {

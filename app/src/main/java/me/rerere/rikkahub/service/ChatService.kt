@@ -115,8 +115,6 @@ import me.rerere.rikkahub.data.ai.tools.createCodeModeTool
 import me.rerere.rikkahub.data.ai.tools.createSearchTools
 import me.rerere.rikkahub.data.ai.tools.createSkillTools
 import me.rerere.rikkahub.data.ai.tools.createWorkspaceTools
-import me.rerere.rikkahub.data.ai.tools.SCRATCH_SHELL
-import me.rerere.rikkahub.data.ai.tools.TaskScratchShell
 import me.rerere.rikkahub.data.ai.tools.isCodeModeTool
 import me.rerere.rikkahub.data.ai.tools.resolveEffectiveBuiltInTools
 import me.rerere.rikkahub.data.ai.tools.shouldUseExternalWebSearch
@@ -1047,26 +1045,6 @@ internal fun resolveDynamicTaskPackDelta(
     removedPacks = initialPacks - currentPacks,
 )
 
-/**
- * Pure gate for the dynamic WORKSPACE-revocation fallback: only when the task just lost
- * WORKSPACE while the global pack remains enabled, the task is still active, and the bound
- * workspace is READY does the scratch shell become available. Global WORKSPACE off stays
- * fail-closed (see [CapabilityPackCatalog.scratchShellAvailable]).
- */
-internal fun shouldProvideScratchFallbackAfterPackChange(
-    delta: DynamicTaskPackDelta,
-    isActiveTask: Boolean,
-    globalEnabledPacks: Set<CapabilityPack>,
-    currentPacks: Set<CapabilityPack>,
-    boundWorkspaceReady: Boolean,
-): Boolean = CapabilityPack.WORKSPACE in delta.removedPacks &&
-    CapabilityPackCatalog.scratchShellAvailable(
-        isActiveTask = isActiveTask,
-        globalEnabledPacks = globalEnabledPacks,
-        effectiveTaskPacks = currentPacks,
-        boundWorkspaceReady = boundWorkspaceReady,
-    )
-
 internal fun createForkConversation(
     source: Conversation,
     messageNodes: List<MessageNode>,
@@ -1298,42 +1276,6 @@ class ChatService(
 
     // 统一会话管理
     private val sessions = ConcurrentHashMap<Uuid, ConversationSession>()
-    private val scratchShells = ConcurrentHashMap<Uuid, TaskScratchShell>()
-    private val scratchShellCloser = DeferredJobCloser<TaskScratchShell>(appScope) { shell ->
-        withContext(Dispatchers.IO) {
-            runCatching { shell.close() }.onFailure { Log.w(TAG, "Task shell cleanup failed", it) }
-        }
-    }
-
-    internal suspend fun closeTaskScratchShell(
-        id: Uuid,
-        expectedTurnOwnerToken: String? = null,
-        waitForJobs: List<Job> = emptyList(),
-    ) {
-        val session = sessions[id]
-        if (expectedTurnOwnerToken != null) {
-            // An old turn that timed out and later unwinds must not delete a newly resumed
-            // turn's scratch shell; only close when the session still belongs to this turn.
-            if (session != null && session.activeTurnOwnerToken != expectedTurnOwnerToken) return
-        }
-        // Detach from the per-conversation map immediately so an immediate resume creates a
-        // fresh shell instead of racing tools against the retiring one.
-        val shell = scratchShells.remove(id) ?: return
-        val activeJobs = buildList {
-            session?.activeGenerationJobs()?.filterTo(this) { !it.isCompleted }
-            waitForJobs.filterTo(this) { !it.isCompleted && it !in this }
-        }
-        scratchShellCloser.closeNowOrAfter(shell, activeJobs)
-    }
-
-    private fun scratchTmpExporterFor(conversationId: Uuid): suspend (String, java.io.OutputStream) -> Unit =
-        { rootfsPath, out ->
-            val shell = scratchShells[conversationId]
-                ?: error("No temporary scratch shell active for task: $conversationId")
-            withContext(Dispatchers.IO) {
-                shell.exportGuestTmpFile(rootfsPath, out)
-            }
-        }
 
     private suspend fun loadConversationLiveOrPersisted(targetId: Uuid): Conversation? {
         val live = runCatching { getConversationFlow(targetId).value }
@@ -3017,20 +2959,20 @@ class ChatService(
             .isCurationSession(conversationId)
         fun currentLiveSettings(): Settings =
             settingsStore.settingsFlow.value.takeIf { !it.init } ?: settings
-        val liveGlobal = currentLiveSettings().enabledCapabilityPacks
-        val engine = taskSessionEngine
-        val tracked = if (engine != null && engine.tracksAuthorization(conversationId)) {
-            engine.resolveLiveAuthorizedPacks(conversationId, liveGlobal)
-        } else {
-            null
+        fun currentPacks(): Set<CapabilityPack> {
+            val global = currentLiveSettings().enabledCapabilityPacks
+            val tracked = taskSessionEngine?.takeIf { it.tracksAuthorization(conversationId) }
+                ?.resolveLiveAuthorizedPacks(conversationId, global)
+            return resolveEffectivePacksForSession(policy, global, tracked)
         }
-        fun currentPacks(): Set<CapabilityPack> =
-            resolveEffectivePacksForSession(policy, liveGlobal, tracked)
         val initialPacks = if (policy.usesPackTools) currentPacks() else null
         fun isToolCurrentlyAuthorized(toolName: String): Boolean {
             if (isMainBotSession) {
                 return toolName != "post_notification" ||
                     CapabilityPack.PHONE_DAILY in currentLiveSettings().enabledCapabilityPacks
+            }
+            if (activeTaskSession != null && toolName in CapabilityPackCatalog.WORKSPACE_EXACT_TOOLS) {
+                return CapabilityPack.WORKSPACE in currentPacks() || taskSessionEngine?.isTaskActive(conversationId) == true
             }
             return !policy.usesPackTools ||
                 CapabilityPackCatalog.isToolAllowedForPacks(toolName, currentPacks())
@@ -3058,10 +3000,6 @@ class ChatService(
             else -> assistant
         }
         val skillCatalog = runCatching { skillManager.listSkills() }.getOrDefault(emptyList())
-        val hasEnabledJsSkill = CapabilityPackCatalog.hasEnabledJsSkill(
-            effectiveAssistant.enabledSkills,
-            skillCatalog,
-        )
 
         val invocationCtx = ToolInvocationContext(
             callerAssistantId = assistant.id.toString(),
@@ -3071,6 +3009,7 @@ class ChatService(
             isUnattended = resolveSessionUnattended(conversationId, activeTaskSession),
             modelCanSeeImages = Modality.IMAGE in model.inputModalities,
             isTaskSession = activeTaskSession != null,
+            hasPersistentWorkspace = { activeTaskSession == null || CapabilityPack.WORKSPACE in currentPacks() },
             allowBrowserInteract = when {
                 activeTaskSession != null ->
                     CapabilityPack.BROWSER_INTERACT in initialPacks.orEmpty()
@@ -3116,13 +3055,7 @@ class ChatService(
             policy.usesPackTools ->
                 CapabilityPackCatalog.localToolOptionsFor(initialPacks.orEmpty())
             isMainBotSession ->
-                CapabilityPackCatalog.mainToolOptions(settings.enabledCapabilityPacks).let { base ->
-                    if (hasEnabledJsSkill && LocalToolOption.JsSkills !in base) {
-                        base + LocalToolOption.JsSkills
-                    } else {
-                        base
-                    }
-                }
+                CapabilityPackCatalog.mainToolOptions(settings.enabledCapabilityPacks)
             else -> assistant.localTools
         }
         tools += localTools.getTools(localOptions, invocationCtx).filter { tool ->
@@ -3158,7 +3091,9 @@ class ChatService(
                 allowRemoteBuiltInToolsInManual = rerunAllowBuiltInToolsInManual,
             )
 
-        if (allowsWorkspaceToolsForPolicy(policy, initialPacks)) {
+        if (activeTaskSession != null && !isMainBotSession) {
+            tools += createWorkerWorkspaceTools(conversationId, assistant, conversation.workspaceCwd, ::currentPacks)
+        } else if (allowsWorkspaceToolsForPolicy(policy, initialPacks)) {
             tools += createWorkspaceToolsIfReady(
                 assistant.workspaceId?.toString(),
                 conversation.workspaceCwd,
@@ -3262,12 +3197,6 @@ class ChatService(
                         addAll(CapabilityPackCatalog.MAIN_BOT_LOCAL_TOOLS)
                         addAll(CapabilityPackCatalog.MAIN_BOT_ORCHESTRATION_TOOLS)
                         if (CapabilityPack.PHONE_DAILY in packs) add("post_notification")
-                        if (CapabilityPack.WORKSPACE in packs || CapabilityPack.PHONE_DAILY in packs ||
-                            CapabilityPackCatalog.hasEnabledJsSkill(
-                                effectiveAssistant.enabledSkills,
-                                runCatching { skillManager.listSkills() }.getOrDefault(emptyList()),
-                            )
-                        ) add("run_js")
                         if (rerunWebSearchActive) {
                             add("search_web")
                             add("web_fetch")
@@ -3321,8 +3250,6 @@ class ChatService(
                 taskArtifactRepo = taskArtifactRepository,
                 taskConversationId = conversationId,
                 taskWorkspaceId = effectiveAssistant.workspaceId,
-                scratchTmpExporter = scratchTmpExporterFor(conversationId),
-                activeScratchShellProvider = { scratchShells.containsKey(conversationId) },
             ) + workerMemoryRecall
         }
 
@@ -3377,13 +3304,12 @@ class ChatService(
         }
         if (CapabilityPackCatalog.scratchShellAvailable(
                 isActiveTask = isActiveTask,
-                globalEnabledPacks = live.enabledCapabilityPacks,
                 effectiveTaskPacks = packs,
                 boundWorkspaceReady = owner.workspaceId?.let {
                     workspaceRepository.isStdioWorkspaceReady(it.toString())
                 } == true,
             )
-        ) baseline.add(SCRATCH_SHELL)
+        ) baseline.addAll(CapabilityPackCatalog.WORKSPACE_EXACT_TOOLS)
         return baseline.sorted()
     }
 
@@ -3442,14 +3368,14 @@ class ChatService(
         }
         val isActiveTask = taskId != null && taskSessionEngine?.isTaskActive(taskId) == true
         val baseline = workerBaselineTools(owner, packs, isActiveTask)
-        val scratchAvailable = SCRATCH_SHELL in baseline
+        val scratchAvailable = "workspace_shell" in baseline
         val unavailable = buildList {
             if (CapabilityPack.WORKSPACE in packs && workspaceNames.isEmpty()) {
                 add("workspace: PRoot not READY (or no bound workspace) — zero workspace tools mount")
             }
             if (CapabilityPack.WORKSPACE !in packs && !scratchAvailable) {
                 add(
-                    "workspace_scratch_shell: unavailable (requires an active task, global workspace enabled, " +
+                    "temporary workspace tools: unavailable (requires an active task, " +
                         "bound workspace READY, and no task workspace pack)",
                 )
             }
@@ -3664,14 +3590,9 @@ class ChatService(
             }
 
             fun isTaskToolCurrentlyAuthorized(toolName: String): Boolean {
-                if (toolName == SCRATCH_SHELL) {
-                    return !isMainBotSession && activeTaskSession != null &&
-                        CapabilityPackCatalog.scratchShellAvailable(
-                            isActiveTask = taskSessionEngine?.isTaskActive(conversationId) == true,
-                            globalEnabledPacks = currentSettings().enabledCapabilityPacks,
-                            effectiveTaskPacks = resolveEffectiveTaskPacks(),
-                            boundWorkspaceReady = boundWorkspaceReady,
-                        )
+                if (!isMainBotSession && activeTaskSession != null && toolName in CapabilityPackCatalog.WORKSPACE_EXACT_TOOLS) {
+                    return boundWorkspaceReady && (CapabilityPack.WORKSPACE in resolveEffectiveTaskPacks() ||
+                        taskSessionEngine?.isTaskActive(conversationId) == true)
                 }
                 if (toolName == "scrape_web" && !currentSettings().searchCommonOptions.enableProviderScrape) {
                     return false
@@ -3681,24 +3602,6 @@ class ChatService(
                         CapabilityPack.PHONE_DAILY in currentSettings().enabledCapabilityPacks
                 }
                 return !usesPackTools || CapabilityPackCatalog.isToolAllowedForPacks(toolName, resolveEffectiveTaskPacks())
-            }
-
-            fun scratchToolIfAuthorized(): List<Tool> {
-                if (!isTaskToolCurrentlyAuthorized(SCRATCH_SHELL)) return emptyList()
-                val ready = workspaceEntity?.takeIf { it.shellStatus == WorkspaceShellStatus.READY.name }
-                    ?: return emptyList()
-                val shell = scratchShells.computeIfAbsent(conversationId) {
-                    TaskScratchShell(
-                        context = context,
-                        workspaceId = ready.id,
-                        compatibilityMode = ready.shellCompatibilityMode,
-                        workspaceRepository = workspaceRepository,
-                    )
-                }
-                return listOf(shell.tool {
-                    isTaskToolCurrentlyAuthorized(SCRATCH_SHELL) &&
-                        workspaceRepository.isStdioWorkspaceReady(ready.id)
-                })
             }
 
             val initialTaskPacks = if (usesPackTools) resolveEffectiveTaskPacks() else null
@@ -3716,6 +3619,7 @@ class ChatService(
                 isUnattended = resolveSessionUnattended(conversationId, activeTaskSession),
                 modelCanSeeImages = Modality.IMAGE in model.inputModalities,
                 isTaskSession = activeTaskSession != null,
+                hasPersistentWorkspace = { activeTaskSession == null || CapabilityPack.WORKSPACE in resolveEffectiveTaskPacks() },
                 allowBrowserInteract = allowBrowserInteractForSession,
                 isToolAuthorized = if (usesPackTools || isMainBotSession) ::isTaskToolCurrentlyAuthorized else null,
                 // Tasks have no artificial step cap (maxTrips is a legacy display-only column).
@@ -3753,10 +3657,6 @@ class ChatService(
                 else -> assistant
             }
             val skillCatalog = runCatching { skillManager.listSkills() }.getOrDefault(emptyList())
-            val hasEnabledJsSkill = CapabilityPackCatalog.hasEnabledJsSkill(
-                effectiveAssistant.enabledSkills,
-                skillCatalog,
-            )
             val allowMemoryWriteTool = when {
                 isMemoryCurationSession -> false
                 isScratchpadSession -> false
@@ -3774,13 +3674,7 @@ class ChatService(
                 }
                 isMainBotSession -> {
                     // Main Bot thin-orchestrator surface: lightweight direct tools + cron/workflow management.
-                    // JS skills are local assets; mount run_js whenever an enabled skill needs it.
                     val mainOptions = CapabilityPackCatalog.mainToolOptions(settings.enabledCapabilityPacks)
-                        .let { base ->
-                            if (hasEnabledJsSkill && LocalToolOption.JsSkills !in base) {
-                                base + LocalToolOption.JsSkills
-                            } else base
-                        }
                     localTools.getTools(mainOptions, baseInvocationCtx).toMutableList()
                 }
                 else -> localTools.getTools(assistant.localTools, baseInvocationCtx).toMutableList()
@@ -3827,18 +3721,12 @@ class ChatService(
                 )
             }
 
-            val allowWorkspaceDirect = when {
-                usesPackTools -> me.rerere.rikkahub.data.bot.CapabilityPack.WORKSPACE in initialTaskPacks.orEmpty()
-                isMainBotSession -> false // Main Bot uses workspace_status / workspace_manage and delegates coding to Task Sessions
-                else -> true
-            }
-            val workspaceTools = if (allowWorkspaceDirect) {
-                createWorkspaceToolsIfReady(
-                    assistant.workspaceId?.toString(),
-                    conversation.workspaceCwd,
-                )
-            } else {
-                scratchToolIfAuthorized()
+            val workspaceTools = when {
+                activeTaskSession != null && !isMainBotSession ->
+                    createWorkerWorkspaceTools(conversationId, assistant, conversation.workspaceCwd, ::resolveEffectiveTaskPacks)
+                allowsWorkspaceToolsForPolicy(sessionToolPolicy, initialTaskPacks) ->
+                    createWorkspaceToolsIfReady(assistant.workspaceId?.toString(), conversation.workspaceCwd)
+                else -> emptyList()
             }
             val workspaceToolApprovalOverrides = workspaceEntity?.toolApprovalOverrides().orEmpty()
             workspaceTools.forEach { wsTool ->
@@ -3848,17 +3736,12 @@ class ChatService(
                         description = wsTool.description,
                         category = "workspace",
                         schema = runCatching { wsTool.parameters() }.getOrNull(),
-                        needsApproval = if (wsTool.name == SCRATCH_SHELL) {
-                            true
-                        } else {
-                            runCatching { wsTool.needsApproval(kotlinx.serialization.json.JsonObject(emptyMap())) }
-                                .getOrElse {
-                                    me.rerere.rikkahub.data.ai.tools.resolveWorkspaceToolApproval(
-                                        wsTool.name,
-                                        workspaceToolApprovalOverrides,
-                                    )
-                                }
-                        },
+                        needsApproval = runCatching { wsTool.needsApproval(kotlinx.serialization.json.JsonObject(emptyMap())) }
+                            .getOrElse {
+                                me.rerere.rikkahub.data.ai.tools.resolveWorkspaceToolApproval(
+                                    wsTool.name, workspaceToolApprovalOverrides,
+                                )
+                            },
                         source = ToolRegistry.ToolSource.WORKSPACE,
                     )
                 )
@@ -4026,36 +3909,9 @@ class ChatService(
                         ) {
                             add(localTools.embeddedTermuxTool)
                         }
-                        if (me.rerere.rikkahub.data.bot.CapabilityPack.WORKSPACE in addedPacks) {
-                            addAll(
-                                runCatching {
-                                    kotlinx.coroutines.runBlocking {
-                                        createWorkspaceToolsIfReady(
-                                            assistant.workspaceId?.toString(),
-                                            conversation.workspaceCwd,
-                                        )
-                                    }
-                                }.getOrDefault(emptyList())
-                            )
-                        }
                         if (me.rerere.rikkahub.data.bot.CapabilityPack.PRIVACY_EXTERNAL in addedPacks) {
                             addAll(loadDynamicMcpTools())
                         }
-                    }
-                    // Task-level WORKSPACE revocation fallback: once WORKSPACE disappears while
-                    // the global pack is still enabled, an active task with a READY bound workspace
-                    // falls back to the same temporary scratch shell instance/gate instead of
-                    // ending up with no shell. Global WORKSPACE off remains fail-closed because
-                    // isTaskToolCurrentlyAuthorized re-checks the live global gate.
-                    if (shouldProvideScratchFallbackAfterPackChange(
-                            delta = delta,
-                            isActiveTask = taskSessionEngine?.isTaskActive(conversationId) == true,
-                            globalEnabledPacks = currentSettings().enabledCapabilityPacks,
-                            currentPacks = currentPacks,
-                            boundWorkspaceReady = boundWorkspaceReady,
-                        )
-                    ) {
-                        addAll(scratchToolIfAuthorized())
                     }
                 }.filter { isTaskToolCurrentlyAuthorized(it.name) }
             }
@@ -4304,14 +4160,14 @@ class ChatService(
                 }
                 val isActiveTask = taskId != null && taskSessionEngine?.isTaskActive(taskId) == true
                 val baseline = workerBaselineTools(owner, packs, isActiveTask)
-                val scratchAvailable = SCRATCH_SHELL in baseline
+                val scratchAvailable = "workspace_shell" in baseline
                 val unavailable = buildList {
                     if (CapabilityPack.WORKSPACE in packs && workspaceNames.isEmpty()) {
                         add("workspace: PRoot not READY (or no bound workspace) — zero workspace tools mount")
                     }
                     if (CapabilityPack.WORKSPACE !in packs && !scratchAvailable) {
                         add(
-                            "workspace_scratch_shell: unavailable (requires an active task, global workspace enabled, " +
+                            "temporary workspace tools: unavailable (requires an active task, " +
                                 "bound workspace READY, and no task workspace pack)",
                         )
                     }
@@ -4382,12 +4238,6 @@ class ChatService(
                             addAll(CapabilityPackCatalog.MAIN_BOT_LOCAL_TOOLS)
                             addAll(CapabilityPackCatalog.MAIN_BOT_ORCHESTRATION_TOOLS)
                             if (CapabilityPack.PHONE_DAILY in packs) add("post_notification")
-                            if (CapabilityPack.WORKSPACE in packs || CapabilityPack.PHONE_DAILY in packs ||
-                                CapabilityPackCatalog.hasEnabledJsSkill(
-                                    effectiveAssistant.enabledSkills,
-                                    runCatching { skillManager.listSkills() }.getOrDefault(emptyList()),
-                                )
-                            ) add("run_js")
                             if (webSearchTools.isNotEmpty() && shouldUseExternalWebSearch(
                                     assistant, model, resolvedProvider, requestPermissionMode(),
                                     toolApprovalPreferences.currentAllowBuiltInServerToolsInManual(),
@@ -4465,8 +4315,6 @@ class ChatService(
                     taskArtifactRepo = taskArtifactRepository,
                     taskConversationId = conversationId,
                     taskWorkspaceId = effectiveAssistant.workspaceId,
-                    scratchTmpExporter = scratchTmpExporterFor(conversationId),
-                    activeScratchShellProvider = { scratchShells.containsKey(conversationId) },
                 ) + workerMemoryRecall
             } else {
                 emptyList()
@@ -4770,12 +4618,11 @@ class ChatService(
                     // Only inject workspace instructions/AGENTS.md when this session actually has
                     // workspace execution rights (NEVER into Main Bot, Memory Curation, or tasks
                     // without WORKSPACE capability pack).
-                    val allowWorkspaceReminder = !isMainBotSession &&
-                        !isMemoryCurationSession &&
-                        (activeTaskSession == null ||
-                            me.rerere.rikkahub.data.bot.CapabilityPack.WORKSPACE in initialTaskPacks.orEmpty())
-                    if (allowWorkspaceReminder) {
-                        add(workspaceReminderTransformer)
+                    if (!isMainBotSession && !isMemoryCurationSession) {
+                        if (activeTaskSession == null) add(workspaceReminderTransformer)
+                        else add(WorkspaceReminderTransformer(workspaceRepository) {
+                            CapabilityPack.WORKSPACE in resolveEffectiveTaskPacks()
+                        })
                     }
                 },
                 outputTransformers = outputTransformers,
@@ -5015,6 +4862,27 @@ class ChatService(
             return localizedGenerationFailure(context, failure)
         }
         return null
+    }
+
+    private suspend fun createWorkerWorkspaceTools(
+        conversationId: Uuid,
+        assistant: Assistant,
+        cwd: String?,
+        currentPacks: () -> Set<CapabilityPack>,
+    ): List<Tool> {
+        val id = assistant.workspaceId?.toString() ?: return emptyList()
+        if (workspaceRepository.getById(id)?.shellStatus != WorkspaceShellStatus.READY.name) return emptyList()
+        fun temporaryAllowed() = CapabilityPackCatalog.scratchShellAvailable(
+            isActiveTask = taskSessionEngine?.isTaskActive(conversationId) == true,
+            effectiveTaskPacks = currentPacks(),
+            boundWorkspaceReady = true,
+        )
+        if (CapabilityPack.WORKSPACE !in currentPacks() && !temporaryAllowed()) return emptyList()
+        return createWorkspaceTools(id, workspaceRepository, cwd) {
+            val granted = CapabilityPack.WORKSPACE in currentPacks()
+            check(granted || temporaryAllowed()) { "Task workspace unavailable" }
+            granted
+        }
     }
 
     private suspend fun createWorkspaceToolsIfReady(workspaceId: String?, cwd: String? = null): List<Tool> {

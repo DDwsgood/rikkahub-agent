@@ -1052,7 +1052,6 @@
       this.captured = captured;
       this.host = host;
       this.freeNames = freeNames;
-      this.ownBudget = new StepBudget();
       this.__rikkaPureArrow = true;
       this._nodeKey = stableExprKey(node);
     }
@@ -1062,8 +1061,9 @@
         const env = new EvalEnv(this.host, false, active);
         return invokeArrow(this.node, this.captured, args || [], env);
       }
-      const env = new EvalEnv(this.host, false, this.ownBudget);
-      return withActiveBudget(this.ownBudget, () => invokeArrow(this.node, this.captured, args || [], env));
+      const budget = new StepBudget();
+      const env = new EvalEnv(this.host, false, budget);
+      return withActiveBudget(budget, () => invokeArrow(this.node, this.captured, args || [], env));
     }
     liveSnapshot() {
       return new SnapshotContext().snapshotRoot(this);
@@ -1123,7 +1123,7 @@
         const res = expr && expr.t === 'Block'
           ? evalBlock(expr.body, scope, env)
           : evalNode(expr, scope, env);
-        if (expr && expr.t === 'Arrow' && isCallable(res)) {
+        if (isCallable(res) && ((expr && expr.t === 'Arrow') || res.__rikkaTemplateHandler)) {
           return res.call([eventValue]);
         }
         return unwrapReturn(res);
@@ -2010,7 +2010,15 @@
       atan2: makeCallable((a) => Math.atan2(toDouble(a[0]), toDouble(a[1]))),
       log: makeCallable((a) => Math.log(toDouble(a[0]))),
       log10: makeCallable((a) => Math.log10(toDouble(a[0]))),
+      log2: makeCallable((a) => Math.log2(toDouble(a[0]))),
+      log1p: makeCallable((a) => Math.log1p(toDouble(a[0]))),
       exp: makeCallable((a) => Math.exp(toDouble(a[0]))),
+      expm1: makeCallable((a) => Math.expm1(toDouble(a[0]))),
+      cbrt: makeCallable((a) => Math.cbrt(toDouble(a[0]))),
+      sinh: makeCallable((a) => Math.sinh(toDouble(a[0]))),
+      cosh: makeCallable((a) => Math.cosh(toDouble(a[0]))),
+      tanh: makeCallable((a) => Math.tanh(toDouble(a[0]))),
+      hypot: makeCallable((a) => Math.hypot(...a.map((v) => toDouble(v)))),
       min: makeCallable((a) => {
         if (a.length === 0) return Infinity;
         let m = toDouble(a[0]);
@@ -2142,6 +2150,20 @@
         const b = toDouble(args[1]);
         const t = toDouble(args[2]);
         return a + (b - a) * t;
+      }),
+      inRange: makeCallable((args) => {
+        const v = toDouble(args[0]);
+        const pair = args[1];
+        if (!Number.isFinite(v) || !Array.isArray(pair) || pair.length < 2) return false;
+        const a = toDouble(pair[0]);
+        const b = toDouble(pair[1]);
+        if (!Number.isFinite(a) || !Number.isFinite(b)) return false;
+        const lo = a <= b ? a : b;
+        const hi = a <= b ? b : a;
+        const bnd = normalizeIntervalBounds(args[2]);
+        const okLo = bnd.leftOpen ? v > lo : v >= lo;
+        const okHi = bnd.rightOpen ? v < hi : v <= hi;
+        return okLo && okHi;
       }),
       range: makeCallable((args) => {
         let start, end, step;
@@ -2574,7 +2596,50 @@
     }
     return range.clamp(Number.isFinite(rounded) ? rounded : clamped);
   }
-  function resolveRikkaStepperModel(props) {
+  function evalNumericFit(fitFn, candidate, onWarn) {
+    if (!isPureArrow(fitFn)) return { ok: true, value: candidate, rejected: false, errored: false };
+    try {
+      const res = withFreshStepBudget(() => fitFn.call([candidate]));
+      if (res === null || res === undefined || res === false) {
+        return { ok: false, value: null, rejected: true, errored: false };
+      }
+      if (typeof res === 'number' && Number.isFinite(res)) {
+        return { ok: true, value: res, rejected: false, errored: false };
+      }
+      if (onWarn) onWarn('fit must return a finite number or null; ignoring fit');
+      return { ok: true, value: candidate, rejected: false, errored: true };
+    } catch (e) {
+      if (onWarn) onWarn('fit threw an error (' + (e && e.message ? e.message : String(e)) + '); ignoring fit');
+      return { ok: true, value: candidate, rejected: false, errored: true };
+    }
+  }
+
+  function evalTextFit(fitFn, candidate, isNumber, onWarn) {
+    if (!isPureArrow(fitFn)) return { ok: true, value: candidate, rejected: false, errored: false };
+    try {
+      const res = withFreshStepBudget(() => fitFn.call([candidate]));
+      if (res === null || res === undefined || res === false) {
+        return { ok: false, value: null, rejected: true, errored: false };
+      }
+      if (isNumber) {
+        if (typeof res === 'number' && Number.isFinite(res)) {
+          return { ok: true, value: res, rejected: false, errored: false };
+        }
+        if (onWarn) onWarn('TextInput number fit must return a finite number or null; ignoring fit');
+        return { ok: true, value: candidate, rejected: false, errored: true };
+      }
+      if (typeof res === 'string' || (typeof res === 'number' && Number.isFinite(res))) {
+        return { ok: true, value: typeof res === 'string' ? res : formatNum(res), rejected: false, errored: false };
+      }
+      if (onWarn) onWarn('TextInput fit must return a string, number, or null; ignoring fit');
+      return { ok: true, value: candidate, rejected: false, errored: true };
+    } catch (e) {
+      if (onWarn) onWarn('fit threw an error (' + (e && e.message ? e.message : String(e)) + '); ignoring fit');
+      return { ok: true, value: candidate, rejected: false, errored: true };
+    }
+  }
+
+  function resolveRikkaStepperModel(props, onWarn) {
     const rawCur = toDouble(props.value);
     const fallbackMin = (Number.isFinite(rawCur) && rawCur < 1) ? Math.min(0, rawCur) : 0;
     const minVal = props.min != null ? (() => {
@@ -2589,27 +2654,181 @@
     const range = RikkaNumberRange.of(minVal, maxVal, Math.max(step, 1));
     const rawValue = Number.isFinite(rawCur) ? rawCur : range.min;
     const current = range.clamp(rawValue);
-    function resolveWrite(next) {
-      if (Number.isNaN(next)) return null;
+    const fitFn = isPureArrow(props.fit) ? props.fit : null;
+    let fitBroken = false;
+    function testFit(v) {
+      if (!fitFn || fitBroken) return { ok: true, value: v, rejected: false, errored: false };
+      const r = evalNumericFit(fitFn, v, (msg) => {
+        if (!fitBroken && onWarn) onWarn(msg);
+      });
+      if (r.errored) fitBroken = true;
+      return r;
+    }
+    function resolveWrite(next, directionHint) {
+      if (!Number.isFinite(next)) return null;
       const written = roundRikkaStepperWrite(next, range, step);
-      return Number.isFinite(written) ? range.clamp(written) : null;
+      if (!Number.isFinite(written)) return null;
+      const clamped = range.clamp(written);
+      if (!fitFn || fitBroken) return clamped;
+      const r0 = testFit(clamped);
+      if (r0.ok) return range.clamp(r0.value);
+      const dir = directionHint === 1 || directionHint === -1
+        ? directionHint
+        : (next > current ? 1 : next < current ? -1 : 0);
+      if (dir !== 0) {
+        let prev = clamped;
+        for (let k = 1; k <= 64; k++) {
+          const probe = roundRikkaStepperWrite(clamped + dir * k * step, range, step);
+          if (probe === prev) break;
+          prev = probe;
+          const rk = testFit(probe);
+          if (rk.errored) return clamped;
+          if (rk.ok) {
+            const v = range.clamp(rk.value);
+            if ((dir > 0 && v > current) || (dir < 0 && v < current)) return v;
+            return v;
+          }
+          if ((dir > 0 && probe >= range.max) || (dir < 0 && probe <= range.min)) break;
+        }
+        return null;
+      }
+      for (let k = 1; k <= 64; k++) {
+        for (const s of [-1, 1]) {
+          const probe = roundRikkaStepperWrite(clamped + s * k * step, range, step);
+          const rk = testFit(probe);
+          if (rk.errored) return clamped;
+          if (rk.ok) return range.clamp(rk.value);
+        }
+      }
+      return null;
     }
     return {
       range,
       step,
       current,
       get canDecrease() {
-        const w = resolveWrite(current - step);
+        const w = resolveWrite(current - step, -1);
         return w != null && w < current;
       },
       get canIncrease() {
-        const w = resolveWrite(current + step);
+        const w = resolveWrite(current + step, 1);
         return w != null && w > current;
       },
       resolveWrite,
     };
   }
-  function resolveRikkaSliderModel(props) {
+
+  const SLIDER_SNAP_CACHE = new Map();
+  const MAX_SNAP_CACHE = 64;
+
+  function cacheGetSnap(key) {
+    if (!SLIDER_SNAP_CACHE.has(key)) return null;
+    const v = SLIDER_SNAP_CACHE.get(key);
+    SLIDER_SNAP_CACHE.delete(key);
+    SLIDER_SNAP_CACHE.set(key, v);
+    return v;
+  }
+
+  function cacheSetSnap(key, val) {
+    if (SLIDER_SNAP_CACHE.size >= MAX_SNAP_CACHE) {
+      const oldest = SLIDER_SNAP_CACHE.keys().next().value;
+      SLIDER_SNAP_CACHE.delete(oldest);
+    }
+    SLIDER_SNAP_CACHE.set(key, val);
+  }
+
+  function normalizeIntervalBounds(raw) {
+    const s = raw == null ? '' : String(raw).trim().toLowerCase();
+    if (s === '()' || s === 'open') return { code: '()', leftOpen: true, rightOpen: true };
+    if (s === '(]' || s === 'left-open' || s === 'open-closed') return { code: '(]', leftOpen: true, rightOpen: false };
+    if (s === '[)' || s === 'right-open' || s === 'closed-open') return { code: '[)', leftOpen: false, rightOpen: true };
+    return { code: '[]', leftOpen: false, rightOpen: false };
+  }
+
+  function extractSliderSnaps(props, range, isLog) {
+    const out = [];
+    const span = range.max - range.min;
+    const tol = span > 0 ? span * 1e-4 : 1e-6;
+    const push = (v, kind, label, snapFlag) => {
+      if (typeof v !== 'number' || !Number.isFinite(v)) return;
+      if (v < range.min - tol || v > range.max + tol) return;
+      const clamped = range.clamp(v);
+      const isPole = kind === 'pole';
+      const allowSnap = snapFlag != null ? Boolean(snapFlag) : !isPole;
+      const hit = out.find((o) => Math.abs(o.value - clamped) <= tol);
+      if (hit) {
+        if (isPole) {
+          hit.kind = 'pole';
+          hit.snap = false;
+          hit.label = label || hit.label;
+        } else if (kind === 'break' && hit.kind !== 'pole' && hit.kind !== 'break') {
+          hit.kind = 'break';
+          hit.label = label || hit.label;
+        }
+        return;
+      }
+      out.push({ value: clamped, kind: kind || 'feature', label: label || '', snap: allowSnap });
+    };
+    const normKind = (k) => {
+      const s = String(k || '').trim().toLowerCase();
+      if (s === 'pole' || s === 'asymptote') return 'pole';
+      if (s === 'break' || s === 'jump' || s === 'discontinuity') return 'break';
+      return 'feature';
+    };
+    const fnSources = [];
+    if (isPureArrow(props.snaps)) {
+      fnSources.push(props.snaps);
+    } else if (Array.isArray(props.snaps)) {
+      for (const it of props.snaps.slice(0, 48)) {
+        if (isPureArrow(it)) fnSources.push(it);
+        else if (typeof it === 'number') push(it, 'feature', '', true);
+        else if (it && typeof it === 'object' && !Array.isArray(it)) {
+          const kind = normKind(it.kind || it.type);
+          const explicitSnap = Object.prototype.hasOwnProperty.call(it, 'snap') ? Boolean(it.snap) : null;
+          push(toDouble(it.value != null ? it.value : it.x), kind, it.label != null ? String(it.label).slice(0, 24) : '', explicitSnap);
+        }
+      }
+    }
+    if (props.snapTo != null) {
+      if (isPureArrow(props.snapTo)) fnSources.push(props.snapTo);
+      else if (Array.isArray(props.snapTo)) {
+        for (const it of props.snapTo) if (isPureArrow(it)) fnSources.push(it);
+      }
+    }
+    if (fnSources.length > 0 && NS.Viz && typeof NS.Viz.plotModel === 'function' && span > 0 && (!isLog || range.min > 0)) {
+      let cacheKey = null;
+      try {
+        cacheKey = range.min + '|' + range.max + '|' + (isLog ? '1' : '0') + '|' + fnSources.map((f) => f.snapshotKey()).join(';');
+      } catch (_) {}
+      let computed = cacheKey ? cacheGetSnap(cacheKey) : null;
+      if (!computed) {
+        computed = [];
+        try {
+          const pm = NS.Viz.plotModel({
+            functions: fnSources.map((fn) => ({ fn })),
+            domain: [range.min, range.max],
+            xAxis: isLog ? { scale: 'log' } : {},
+            features: ['roots', 'extrema', 'intersections'],
+          }, 260, 160);
+          if (pm) {
+            for (const c of pm.curves || []) {
+              for (const p of c.poles || []) computed.push({ value: p, kind: 'pole', label: '极点', snap: false });
+              for (const j of c.jumps || []) computed.push({ value: j, kind: 'break', label: '断点', snap: true });
+            }
+            const tagMap = { max: '极大', min: '极小', root: '零点', intersection: '交点' };
+            for (const pt of pm.points || []) {
+              if (pt.auto) computed.push({ value: pt.x, kind: 'feature', label: tagMap[pt.auto] || '特征点', snap: true });
+            }
+          }
+        } catch (_) {}
+        if (cacheKey) cacheSetSnap(cacheKey, computed);
+      }
+      for (const item of computed) push(item.value, item.kind, item.label, item.snap);
+    }
+    return out.sort((a, b) => a.value - b.value).slice(0, 32);
+  }
+
+  function resolveRikkaSliderModel(props, forcedKind, onWarn) {
     const minVal = (() => {
       const d = toDouble(props.min);
       return Number.isFinite(d) ? d : 0;
@@ -2618,24 +2837,112 @@
       const d = toDouble(props.max);
       return Number.isFinite(d) ? d : 100;
     })() : 100;
-    const step = sanitizeRikkaStep(toDouble(props.step));
     const range = RikkaNumberRange.of(minVal, rawMax, 1);
-    const rawVal = (() => {
-      const d = toDouble(props.value);
-      return Number.isFinite(d) ? d : range.min;
-    })();
-    const current = range.clamp(rawVal);
     const span = range.max - range.min;
-    let steps = 0;
-    if (Number.isFinite(span) && span > 0) {
-      const intervals = span / step;
-      if (Number.isFinite(intervals) && intervals >= 2 && intervals <= 1001 && Math.abs(intervals - Math.round(intervals)) < 1e-6) {
-        steps = Math.round(intervals) - 1;
+
+    const stepIsAny = typeof props.step === 'string' && props.step.trim().toLowerCase() === 'any';
+    const rawStepNum = props.step != null && !stepIsAny ? toDouble(props.step) : NaN;
+    const hasExplicitNumericStep = Number.isFinite(rawStepNum) && rawStepNum > 0;
+    const hasCustomScale = isPureArrow(props.scale);
+    const isLogRequested = typeof props.scale === 'string' && props.scale.trim().toLowerCase() === 'log';
+    const hasFnSnaps = isPureArrow(props.snaps) || isPureArrow(props.snapTo) ||
+      (Array.isArray(props.snaps) && props.snaps.some(isPureArrow)) ||
+      (Array.isArray(props.snapTo) && props.snapTo.some(isPureArrow));
+
+    const isContinuous = forcedKind === 'continuous'
+      ? true
+      : forcedKind === 'discrete'
+        ? false
+        : (stepIsAny || (!hasExplicitNumericStep && (isLogRequested || hasCustomScale || props.bounds != null || hasFnSnaps)));
+
+    const step = isContinuous ? 0 : sanitizeRikkaStep(hasExplicitNumericStep ? rawStepNum : 1);
+
+    // Scale mapping: linear, log, or custom monotonic function scale={t => ...}
+    let scaleMode = 'linear';
+    let scaleWarning = null;
+    let logLo = 0;
+    let logHi = 1;
+    let customScaleFn = null;
+    let customMin = range.min;
+    let customMax = range.max;
+
+    if (hasCustomScale) {
+      let valid = true;
+      const ys = [];
+      try {
+        withFreshStepBudget(() => {
+          for (let i = 0; i <= 16; i++) {
+            const y = toDouble(props.scale.call([i / 16]));
+            if (!Number.isFinite(y)) { valid = false; break; }
+            if (i > 0 && y <= ys[i - 1]) { valid = false; break; }
+            ys.push(y);
+          }
+        });
+      } catch (e) {
+        valid = false;
       }
+      if (valid && ys.length === 17 && ys[16] > ys[0]) {
+        scaleMode = 'custom';
+        customScaleFn = props.scale;
+        customMin = ys[0];
+        customMax = ys[16];
+      } else {
+        scaleWarning = 'Slider scale function must be strictly increasing on [0, 1]; falling back to linear scale';
+        if (onWarn) onWarn(scaleWarning);
+      }
+    } else if (isLogRequested && range.min > 0 && range.max > range.min) {
+      scaleMode = 'log';
+      logLo = Math.log10(range.min);
+      logHi = Math.log10(range.max);
     }
-    function resolveWrite(next) {
+    const isLog = scaleMode === 'log';
+
+    const valAt = (f) => {
+      const cf = Math.max(0, Math.min(1, Number.isFinite(f) ? f : 0));
+      if (scaleMode === 'custom') {
+        try {
+          const y = toDouble(withFreshStepBudget(() => customScaleFn.call([cf])));
+          if (Number.isFinite(y)) return range.clamp(y);
+        } catch (_) {}
+        return range.valueAt(cf);
+      }
+      if (scaleMode === 'log') return range.clamp(Math.pow(10, logLo + cf * (logHi - logLo)));
+      return range.valueAt(cf);
+    };
+
+    const fracOf = (v) => {
+      if (!Number.isFinite(v)) return 0;
+      const c = range.clamp(v);
+      if (scaleMode === 'custom') {
+        if (c <= customMin) return 0;
+        if (c >= customMax) return 1;
+        try {
+          return withFreshStepBudget(() => {
+            let lo = 0;
+            let hi = 1;
+            for (let i = 0; i < 44; i++) {
+              const mid = (lo + hi) * 0.5;
+              const ym = toDouble(customScaleFn.call([mid]));
+              if (!Number.isFinite(ym)) return range.fraction(c);
+              if (ym < c) lo = mid;
+              else hi = mid;
+            }
+            return (lo + hi) * 0.5;
+          });
+        } catch (_) {
+          return range.fraction(c);
+        }
+      }
+      if (scaleMode === 'log') {
+        return Math.max(0, Math.min(1, (Math.log10(Math.max(range.min, c)) - logLo) / (logHi - logLo)));
+      }
+      return range.fraction(c);
+    };
+
+    function snapStepOnly(next) {
       if (!Number.isFinite(next)) return null;
       const target = range.clamp(next);
+      if (isContinuous) return cleanContinuous(target);
       const offset = (target - range.min) / step;
       let snapped;
       if (Number.isFinite(offset)) {
@@ -2647,19 +2954,458 @@
       const scaled = snapped * 1e9;
       const rounded = Number.isFinite(scaled) ? Math.round(scaled) / 1e9 : snapped;
       const bounded = Number.isFinite(rounded) ? range.clamp(rounded) : snapped;
-      return Number.isFinite(bounded) ? bounded : null;
+      return Number.isFinite(bounded) ? (Object.is(bounded, -0) ? 0 : bounded) : null;
     }
+
+    function cleanContinuous(v) {
+      if (!Number.isFinite(v)) return range.min;
+      const c = range.clamp(v);
+      if (c === range.min || c === range.max) return c;
+      if (scaleMode === 'log') {
+        const mag = Math.pow(10, Math.floor(Math.log10(Math.abs(c))) - 2);
+        const r = Math.round(c / mag) * mag;
+        return range.clamp(Math.round(r * 1e9) / 1e9);
+      }
+      let localSpan = span;
+      if (scaleMode === 'custom') {
+        const f = fracOf(c);
+        const dVal = Math.abs(valAt(Math.min(1, f + 0.005)) - valAt(Math.max(0, f - 0.005))) / 0.01;
+        if (Number.isFinite(dVal) && dVal > 0) localSpan = dVal;
+      }
+      if (!Number.isFinite(localSpan) || localSpan <= 0) return c;
+      const digits = localSpan >= 500 ? 0 : localSpan >= 50 ? 1 : localSpan >= 5 ? 2 : localSpan >= 0.5 ? 3 : localSpan >= 0.05 ? 4 : 5;
+      const k = Math.pow(10, digits);
+      const r = Math.round(c * k) / k;
+      return range.clamp(Object.is(r, -0) ? 0 : r);
+    }
+
+    let steps = 0;
+    let tickCount = 0;
+    if (!isContinuous && Number.isFinite(span) && span > 0) {
+      const intervals = span / step;
+      if (Number.isFinite(intervals) && Math.abs(intervals - Math.round(intervals)) < 1e-6) {
+        if (intervals >= 2 && intervals <= 1001) steps = Math.round(intervals) - 1;
+        if (intervals >= 2 && intervals <= 20) tickCount = Math.round(intervals);
+      }
+    }
+
+    const bounds = normalizeIntervalBounds(props.bounds);
+    const snaps = extractSliderSnaps(props, range, isLog);
+
+    // Optional fit={v => ...} constraint
+    const fitFn = isPureArrow(props.fit) ? props.fit : null;
+    let fitBroken = false;
+    let fitWarned = false;
+    function checkFit(v) {
+      if (!fitFn || fitBroken) return { ok: true, value: v, rejected: false, errored: false };
+      const r = evalNumericFit(fitFn, v, (msg) => {
+        if (!fitWarned && onWarn) { fitWarned = true; onWarn(msg); }
+      });
+      if (r.errored) fitBroken = true;
+      return r;
+    }
+
+    // Sample track to visualize forbidden segments & isolated forbidden points (endpoints/steps/snaps)
+    const forbiddenRanges = [];
+    const forbiddenPoints = [];
+    if (fitFn && span > 0) {
+      if (!isContinuous && step > 0 && span / step <= 200) {
+        const cnt = Math.round(span / step);
+        const grid = [];
+        try {
+          withFreshStepBudget(() => {
+            for (let k = 0; k <= cnt; k++) {
+              const v = snapStepOnly(range.min + k * step);
+              const res = fitFn.call([v]);
+              if (res === null || res === undefined || res === false) {
+                grid.push({ f: fracOf(v), v, ok: false });
+              } else if (typeof res === 'number' && Number.isFinite(res)) {
+                grid.push({ f: fracOf(v), v, ok: true });
+              } else {
+                fitBroken = true;
+                if (!fitWarned && onWarn) { fitWarned = true; onWarn('fit must return a finite number or null; ignoring fit'); }
+                break;
+              }
+            }
+          });
+        } catch (e) {
+          fitBroken = true;
+          if (!fitWarned && onWarn) { fitWarned = true; onWarn('fit threw an error (' + (e && e.message ? e.message : String(e)) + '); ignoring fit'); }
+        }
+        if (!fitBroken && grid.length === cnt + 1) {
+          let i = 0;
+          while (i <= cnt) {
+            if (!grid[i].ok) {
+              const sIdx = i;
+              while (i <= cnt && !grid[i].ok) i++;
+              const eIdx = i - 1;
+              if (sIdx === eIdx) forbiddenPoints.push({ frac: grid[sIdx].f, value: grid[sIdx].v });
+              else forbiddenRanges.push([grid[sIdx].f, grid[eIdx].f]);
+            } else {
+              i++;
+            }
+          }
+        }
+      } else {
+        const N = 96;
+        const states = [];
+        try {
+          withFreshStepBudget(() => {
+            for (let i = 0; i <= N; i++) {
+              const f = i / N;
+              const v = i === 0 ? range.min : i === N ? range.max : cleanContinuous(valAt(f));
+              const res = fitFn.call([v]);
+              if (res === null || res === undefined || res === false) {
+                states.push({ f, v, ok: false });
+              } else if (typeof res === 'number' && Number.isFinite(res)) {
+                states.push({ f, v, ok: true });
+              } else {
+                fitBroken = true;
+                if (!fitWarned && onWarn) { fitWarned = true; onWarn('fit must return a finite number or null; ignoring fit'); }
+                break;
+              }
+            }
+          });
+        } catch (e) {
+          fitBroken = true;
+          if (!fitWarned && onWarn) { fitWarned = true; onWarn('fit threw an error (' + (e && e.message ? e.message : String(e)) + '); ignoring fit'); }
+        }
+        if (!fitBroken && states.length === N + 1) {
+          const refineBoundary = (fBad, fGood) => {
+            let a = fBad;
+            let b = fGood;
+            for (let k = 0; k < 8; k++) {
+              const m = (a + b) * 0.5;
+              const vm = valAt(m);
+              const r = checkFit(vm);
+              if (r.errored) break;
+              if (r.ok) b = m;
+              else a = m;
+            }
+            return (a + b) * 0.5;
+          };
+          let i = 0;
+          while (i <= N) {
+            if (!states[i].ok) {
+              const startIdx = i;
+              while (i <= N && !states[i].ok) i++;
+              const endIdx = i - 1;
+              if (startIdx === endIdx && (startIdx === 0 || startIdx === N)) {
+                forbiddenPoints.push({ frac: states[startIdx].f, value: states[startIdx].v });
+              } else {
+                const fL = startIdx > 0 ? refineBoundary(states[startIdx].f, states[startIdx - 1].f) : 0;
+                const fR = endIdx < N ? refineBoundary(states[endIdx].f, states[endIdx + 1].f) : 1;
+                if (fR - fL > 0.006) forbiddenRanges.push([fL, fR]);
+                else forbiddenPoints.push({ frac: (fL + fR) * 0.5, value: states[startIdx].v });
+              }
+            } else {
+              i++;
+            }
+          }
+          const insideForbidden = (f) =>
+            forbiddenRanges.some(([a, b]) => f >= a - 0.006 && f <= b + 0.006) ||
+            forbiddenPoints.some((p) => Math.abs(p.frac - f) <= 0.008);
+          for (const sp of snaps) {
+            if (!checkFit(sp.value).ok) {
+              const f = fracOf(sp.value);
+              if (!insideForbidden(f)) forbiddenPoints.push({ frac: f, value: sp.value });
+            }
+          }
+        }
+      }
+    }
+
+    function fitNearest(cand, candFrac, loLimit, hiLimit) {
+      const loB = loLimit != null ? Math.max(range.min, loLimit) : range.min;
+      const hiB = hiLimit != null ? Math.min(range.max, hiLimit) : range.max;
+      const clampedCand = Math.max(loB, Math.min(hiB, cand));
+      if (!fitFn || fitBroken) return clampedCand;
+      const r0 = checkFit(clampedCand);
+      if (r0.errored) return clampedCand;
+      if (r0.ok) {
+        const out = range.clamp(r0.value);
+        if (out >= loB - 1e-12 && out <= hiB + 1e-12) return Math.max(loB, Math.min(hiB, out));
+      }
+      if (!isContinuous && step > 0) {
+        const maxSteps = Math.min(400, Math.ceil(span / step) + 2);
+        let bestVal = null;
+        let bestDist = Infinity;
+        for (let k = 1; k <= maxSteps; k++) {
+          let foundAtK = false;
+          for (const dir of [-1, 1]) {
+            const raw = clampedCand + dir * k * step;
+            if (raw < loB - 1e-9 || raw > hiB + 1e-9) continue;
+            const sv = snapStepOnly(raw);
+            if (sv == null || sv < loB - 1e-9 || sv > hiB + 1e-9) continue;
+            const rk = checkFit(sv);
+            if (rk.errored) return clampedCand;
+            if (rk.ok) {
+              const v = Math.max(loB, Math.min(hiB, range.clamp(rk.value)));
+              const d = Math.abs(fracOf(v) - candFrac);
+              if (d < bestDist) { bestDist = d; bestVal = v; }
+              foundAtK = true;
+            }
+          }
+          if (foundAtK) break;
+        }
+        return bestVal;
+      }
+      // Continuous nearest legal search: symmetric fraction scan + 16-step boundary bisection
+      const fLo = fracOf(loB);
+      const fHi = fracOf(hiB);
+      const f0 = Math.max(fLo, Math.min(fHi, candFrac));
+      const df = 1 / 128;
+      let bestVal = null;
+      let bestDist = Infinity;
+      const tryDir = (dir) => {
+        let prevBad = f0;
+        for (let k = 1; k <= 130; k++) {
+          const fk = Math.max(fLo, Math.min(fHi, f0 + dir * k * df));
+          const vk = valAt(fk);
+          const rk = checkFit(vk);
+          if (rk.errored) return clampedCand;
+          if (rk.ok) {
+            // Bisect between prevBad and fk to land right at the legal edge
+            let a = prevBad;
+            let b = fk;
+            let goodVal = Math.max(loB, Math.min(hiB, range.clamp(rk.value)));
+            for (let it = 0; it < 16; it++) {
+              const m = (a + b) * 0.5;
+              const vm = valAt(m);
+              const rm = checkFit(vm);
+              if (rm.errored) break;
+              if (rm.ok) {
+                b = m;
+                goodVal = Math.max(loB, Math.min(hiB, range.clamp(rm.value)));
+              } else {
+                a = m;
+              }
+            }
+            const cleaned = cleanContinuous(goodVal);
+            if (cleaned >= loB - 1e-12 && cleaned <= hiB + 1e-12) {
+              const rc = checkFit(cleaned);
+              if (!rc.errored && rc.ok) {
+                goodVal = Math.max(loB, Math.min(hiB, range.clamp(rc.value)));
+              }
+            }
+            const d = Math.abs(fracOf(goodVal) - f0);
+            if (d < bestDist) { bestDist = d; bestVal = goodVal; }
+            return null;
+          }
+          prevBad = fk;
+          if ((dir < 0 && fk <= fLo) || (dir > 0 && fk >= fHi)) break;
+        }
+        return null;
+      };
+      const errL = tryDir(-1);
+      if (errL != null) return errL;
+      const errR = tryDir(1);
+      if (errR != null) return errR;
+      return bestVal;
+    }
+
+    const isInterval = Array.isArray(props.value);
+    const rawMinSpan = props.minSpan != null ? toDouble(props.minSpan) : NaN;
+    const minSpan = isContinuous
+      ? (isLog
+        ? (Number.isFinite(rawMinSpan) && rawMinSpan > 0 ? Math.min(rawMinSpan, span * 0.9) : 0)
+        : (Number.isFinite(rawMinSpan) && rawMinSpan > 0 ? Math.min(rawMinSpan, span) : span * 0.01))
+      : (Number.isFinite(rawMinSpan) && rawMinSpan > 0 ? Math.min(rawMinSpan, Math.max(0, span)) : Math.min(step, Math.max(0, span)));
+    const minFracGap = isContinuous
+      ? (scaleMode !== 'linear' ? 0.025 : (span > 0 ? Math.min(0.95, minSpan / span) : 0))
+      : (span > 0 ? Math.min(0.95, minSpan / span) : 0);
+
+    const rawScalar = !isInterval ? toDouble(props.value) : NaN;
+    const current = isContinuous
+      ? cleanContinuous(Number.isFinite(rawScalar) ? rawScalar : range.min)
+      : range.clamp(Number.isFinite(rawScalar) ? rawScalar : range.min);
+
+    let currentRange = null;
+    if (isInterval) {
+      const a0 = toDouble(props.value[0]);
+      const b0 = toDouble(props.value[1]);
+      let lo = snapStepOnly(Number.isFinite(a0) ? a0 : range.min);
+      let hi = snapStepOnly(Number.isFinite(b0) ? b0 : range.max);
+      if (lo == null) lo = range.min;
+      if (hi == null) hi = range.max;
+      if (lo > hi) { const t = lo; lo = hi; hi = t; }
+      if (fracOf(hi) - fracOf(lo) < minFracGap && span > 0) {
+        const fHi = Math.min(1, fracOf(lo) + minFracGap);
+        hi = snapStepOnly(valAt(fHi));
+        if (fracOf(hi) - fracOf(lo) < minFracGap) lo = snapStepOnly(valAt(Math.max(0, fracOf(hi) - minFracGap)));
+      }
+      currentRange = [lo, hi];
+    }
+
+    // Strict processing order (report §3.3):
+    // 1. Filter snaps to legal ones (snap !== false and accepted by fit)
+    // 2. If within screen radius, use legal snap
+    // 3. Otherwise apply fit (with nearest legal fallback)
+    function applySnap(rawVal, snapRadiusFrac, excludeLow, excludeHigh) {
+      if (!snaps.length || !Number.isFinite(rawVal)) return { value: snapStepOnly(rawVal), snap: null };
+      const f = fracOf(rawVal);
+      let best = null;
+      let bestVal = null;
+      let bestDist = snapRadiusFrac;
+      for (const s of snaps) {
+        if (s.snap === false) continue;
+        if (excludeLow != null && s.value < excludeLow - 1e-12) continue;
+        if (excludeHigh != null && s.value > excludeHigh + 1e-12) continue;
+        const fitRes = checkFit(s.value);
+        if (!fitRes.ok) continue;
+        const finalV = range.clamp(fitRes.value);
+        if (excludeLow != null && finalV < excludeLow - 1e-12) continue;
+        if (excludeHigh != null && finalV > excludeHigh + 1e-12) continue;
+        const d = Math.abs(fracOf(s.value) - f);
+        if (d <= bestDist) {
+          bestDist = d;
+          best = s;
+          bestVal = finalV;
+        }
+      }
+      return best ? { value: bestVal, snap: best } : { value: snapStepOnly(rawVal), snap: null };
+    }
+
+    function snapAt(val) {
+      if (!snaps.length || !Number.isFinite(val)) return null;
+      const eps = span > 0 ? span * 1e-4 : 1e-6;
+      return snaps.find((s) => s.snap !== false && Math.abs(s.value - val) <= eps) || null;
+    }
+
+    function resolveWrite(next, opts) {
+      if (!Number.isFinite(next)) return null;
+      const snapRad = opts && opts.snapRadiusFrac ? opts.snapRadiusFrac : 0;
+      const cand = snapStepOnly(next);
+      if (cand == null) return null;
+      if (snapRad > 0 && snaps.length > 0) {
+        const s = applySnap(next, snapRad);
+        if (s.snap) return s.value;
+      }
+      return fitNearest(cand, fracOf(cand), null, null);
+    }
+
+    function resolveIntervalWrite(a, b, anchor, opts) {
+      const snapRad = opts && opts.snapRadiusFrac ? opts.snapRadiusFrac : 0;
+      let fA = fracOf(a);
+      let fB = fracOf(b);
+      if (anchor === 'start') {
+        fA = Math.max(0, Math.min(fB - minFracGap, fA));
+      } else if (anchor === 'end') {
+        fB = Math.min(1, Math.max(fA + minFracGap, fB));
+      } else {
+        if (fA > fB) { const t = fA; fA = fB; fB = t; }
+        if (fB - fA < minFracGap) {
+          fB = Math.min(1, fA + minFracGap);
+          if (fB - fA < minFracGap) fA = Math.max(0, fB - minFracGap);
+        }
+      }
+      let lo = snapStepOnly(anchor === 'end' ? a : valAt(fA));
+      let hi = snapStepOnly(anchor === 'start' ? b : valAt(fB));
+      if (lo == null) lo = range.min;
+      if (hi == null) hi = range.max;
+      if (scaleMode === 'linear' && minSpan > 0 && hi - lo < minSpan && span >= minSpan) {
+        if (anchor === 'start') lo = snapStepOnly(Math.max(range.min, hi - minSpan));
+        else hi = snapStepOnly(Math.min(range.max, lo + minSpan));
+      }
+      if (anchor === 'start') {
+        const hiLim = scaleMode === 'linear' ? hi - minSpan : valAt(Math.max(0, fracOf(hi) - minFracGap));
+        if (snapRad > 0 && snaps.length > 0) {
+          const sr = applySnap(a, snapRad, range.min, hiLim);
+          if (sr.snap) lo = sr.value;
+          else lo = fitNearest(lo, fracOf(lo), range.min, hiLim);
+        } else {
+          lo = fitNearest(lo, fracOf(lo), range.min, hiLim);
+        }
+        if (lo == null) return null;
+      } else if (anchor === 'end') {
+        const loLim = scaleMode === 'linear' ? lo + minSpan : valAt(Math.min(1, fracOf(lo) + minFracGap));
+        if (snapRad > 0 && snaps.length > 0) {
+          const sr = applySnap(b, snapRad, loLim, range.max);
+          if (sr.snap) hi = sr.value;
+          else hi = fitNearest(hi, fracOf(hi), loLim, range.max);
+        } else {
+          hi = fitNearest(hi, fracOf(hi), loLim, range.max);
+        }
+        if (hi == null) return null;
+      } else {
+        lo = fitNearest(lo, fracOf(lo), range.min, range.max);
+        hi = fitNearest(hi, fracOf(hi), lo != null ? lo : range.min, range.max);
+        if (lo == null || hi == null) return null;
+        if (lo > hi) { const t = lo; lo = hi; hi = t; }
+      }
+      return [lo, hi];
+    }
+
+    function panInterval(startPair, deltaFrac) {
+      const fA = fracOf(startPair[0]);
+      const fB = fracOf(startPair[1]);
+      const d = Math.max(-fA, Math.min(1 - fB, deltaFrac));
+      let lo, hi;
+      if (!isContinuous && scaleMode === 'linear') {
+        const width = startPair[1] - startPair[0];
+        lo = snapStepOnly(valAt(fA + d));
+        hi = snapStepOnly(lo + width);
+        if (hi > range.max) { hi = range.max; lo = snapStepOnly(hi - width); }
+        if (lo < range.min) { lo = range.min; hi = snapStepOnly(lo + width); }
+      } else {
+        lo = snapStepOnly(valAt(fA + d));
+        hi = snapStepOnly(valAt(fB + d));
+      }
+      if (fitFn && !fitBroken) {
+        const rA = checkFit(lo);
+        const rB = checkFit(hi);
+        if (!rA.ok || !rB.ok) {
+          const fLo = fitNearest(lo, fracOf(lo), range.min, hi);
+          const fHi = fitNearest(hi, fracOf(hi), fLo != null ? fLo : range.min, range.max);
+          if (fLo == null || fHi == null) return null;
+          lo = fLo;
+          hi = fHi;
+        } else {
+          lo = range.clamp(rA.value);
+          hi = range.clamp(rB.value);
+        }
+      }
+      return [lo, hi];
+    }
+
     return {
+      mode: isContinuous ? 'continuous' : 'discrete',
+      isContinuous,
+      scaleMode,
+      scaleWarning,
+      isLog,
       range,
       step,
-      current,
-      get fraction() {
-        return range.fraction(current);
-      },
       steps,
+      tickCount,
+      isInterval,
+      bounds,
+      snaps,
+      forbiddenRanges,
+      forbiddenPoints,
+      fitBroken,
+      minSpan,
+      current,
+      currentRange,
+      get fraction() { return fracOf(current); },
+      fracOf,
+      valAt,
+      applySnap,
+      snapAt,
       resolveWrite,
+      resolveIntervalWrite,
+      panInterval,
     };
   }
+
+  function resolveRikkaDiscreteSliderModel(props, onWarn) {
+    return resolveRikkaSliderModel(props, 'discrete', onWarn);
+  }
+
+  function resolveRikkaContinuousSliderModel(props, onWarn) {
+    return resolveRikkaSliderModel(props, 'continuous', onWarn);
+  }
+
   function resolveRikkaGaugeModel(props) {
     const minVal = (() => {
       const d = toDouble(props.min);
@@ -2681,8 +3427,13 @@
     RikkaNumberRange,
     sanitizeRikkaStep,
     roundRikkaStepperWrite,
+    normalizeIntervalBounds,
+    evalNumericFit,
+    evalTextFit,
     resolveRikkaStepperModel,
     resolveRikkaSliderModel,
+    resolveRikkaDiscreteSliderModel,
+    resolveRikkaContinuousSliderModel,
     resolveRikkaGaugeModel,
   };
 

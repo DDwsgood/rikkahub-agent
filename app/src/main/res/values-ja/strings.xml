@@ -2005,7 +2005,6 @@ mDNSアドレス: .localホスト名を使用し、IPを知らなくても同じ
   <string name="tool_display_skill_get_content">スキル内容を取得</string>
   <string name="tool_display_skill_install_from_url">URLからスキルをインストール</string>
   <string name="tool_display_skill_install_from_text">テキストからスキルをインストール</string>
-  <string name="tool_display_run_js">JSスキルを実行</string>
   <string name="tool_display_eval_javascript">JavaScriptを実行</string>
   <string name="tool_display_clipboard_tool">クリップボード</string>
   <string name="tool_display_text_to_speech">テキスト読み上げ</string>

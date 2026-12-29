@@ -2076,7 +2076,6 @@
   <string name="tool_display_skill_get_content">讀取技能內容</string>
   <string name="tool_display_skill_install_from_url">從網址安裝技能</string>
   <string name="tool_display_skill_install_from_text">從文字安裝技能</string>
-  <string name="tool_display_run_js">執行 JS 技能</string>
   <string name="tool_display_eval_javascript">執行 JavaScript</string>
   <string name="tool_display_clipboard_tool">剪貼簿</string>
   <string name="tool_display_text_to_speech">文字轉語音</string>
@@ -2871,7 +2870,7 @@
   <string name="setting_bot_profile_models_compaction_desc">管理主力 / 輕量 / 深度三檔模型與長對話自動整理閾值</string>
   <string name="setting_cap_pack_workspace_title">Workspace 沙箱工作區</string>
   <string name="setting_cap_pack_workspace_desc">持久化 PRoot Linux 工作區（/workspace）、檔案讀寫，以及完整的 Python / Node / Shell 工具鏈（bash、git、rg、fd、jq、curl、ssh、zip、uv 等）</string>
-  <string name="setting_cap_pack_workspace_scratch_hint">關閉後，所有任務都無法使用持久工作區或臨時 shell。開啟後，若綁定的工作區已就緒，未獲工作區授權的任務可使用臨時 shell。它無法存取 /workspace 和 /sdcard，但可讀寫 /usr、/bin 等共用系統工具目錄。</string>
+  <string name="setting_cap_pack_workspace_scratch_hint">Linux 就緒後，各任務共用同一套 shell、已安裝的套件和 /tmp。未授權時不掛載 /workspace 和 /sdcard，其他已啟用的掛載仍可用。透過提示詞要求任務不修改永久系統設定。重新啟動應用程式或執行 clean_tmp 會清空 /tmp。</string>
   <string name="setting_cap_pack_browser_title">瀏覽器深度互動</string>
   <string name="setting_cap_pack_browser_desc">共享登入態 WebView 點擊、輸入、表單送出、頁面 JS 執行與視口控制（唯讀瀏覽已在基線常駐）</string>
   <string name="setting_cap_pack_phone_title">手機日常與本地工具</string>

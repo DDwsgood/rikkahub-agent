@@ -14,7 +14,6 @@
   const NumberRange = NS.NumberRange;
   const Ordering = NS.Ordering;
   const Diagrams = NS.Diagrams;
-  const Plot = NS.Plot;
   const RichContent = NS.RichContent;
   const SurfaceMod = NS.Surface;
   const SVG_NS = 'http://www.w3.org/2000/svg';
@@ -309,9 +308,9 @@
   const TEX_SYMBOLS = {
     times: '×', cdot: '·', div: '÷', pm: '±', mp: '∓', le: '≤', leq: '≤', ge: '≥', geq: '≥',
     ne: '≠', neq: '≠', approx: '≈', equiv: '≡', lt: '<', gt: '>',
-    pi: 'π', alpha: 'α', beta: 'β', gamma: 'γ', delta: 'δ', Delta: 'Δ', theta: 'θ',
-    lambda: 'λ', mu: 'μ', sigma: 'σ', omega: 'ω', Omega: 'Ω', phi: 'φ', varphi: 'φ',
-    psi: 'ψ', rho: 'ρ', tau: 'τ', nu: 'ν', xi: 'ξ', zeta: 'ζ', eta: 'η', epsilon: 'ε',
+    pi: 'π', Pi: 'Π', alpha: 'α', beta: 'β', gamma: 'γ', Gamma: 'Γ', delta: 'δ', Delta: 'Δ', theta: 'θ', Theta: 'Θ',
+    lambda: 'λ', Lambda: 'Λ', mu: 'μ', sigma: 'σ', Sigma: 'Σ', omega: 'ω', Omega: 'Ω', phi: 'φ', varphi: 'φ', Phi: 'Φ',
+    psi: 'ψ', Psi: 'Ψ', rho: 'ρ', tau: 'τ', nu: 'ν', xi: 'ξ', zeta: 'ζ', eta: 'η', epsilon: 'ε',
     varepsilon: 'ε', iota: 'ι', kappa: 'κ', chi: 'χ',
     infty: '∞', to: '→', rightarrow: '→', leftarrow: '←', leftrightarrow: '↔',
     Rightarrow: '⇒', Leftarrow: '⇐', mapsto: '↦',
@@ -393,7 +392,12 @@
           }
         } else if (Object.prototype.hasOwnProperty.call(TEX_SYMBOLS, cmd)) {
           const sym = TEX_SYMBOLS[cmd];
-          if (sym !== '') parent.appendChild(document.createTextNode(sym));
+          if (sym !== '') {
+            const isOp = /^(sin|cos|tan|log|ln|lim|max|min|exp)$/.test(cmd);
+            const prevCh = i > 0 ? s[i - 1] : '';
+            const padL = isOp && /[a-zA-Z0-9)]/.test(prevCh) ? ' ' : '';
+            parent.appendChild(document.createTextNode(padL + sym));
+          }
           i = j;
           continue;
         } else {
@@ -1257,7 +1261,7 @@
       const tRender0 = SurfaceMod.nowMs();
       const keptToast = Array.from(this.root.children).find((c) => c.classList && c.classList.contains('rk-toast')) || null;
       if (keptToast && keptToast.parentNode) keptToast.parentNode.removeChild(keptToast);
-      while (this.root.firstChild) this.root.removeChild(this.root.firstChild);
+      this.root.replaceChildren();
       this.root.className = 'rk-surface' + (opts.rtl ? ' rk-rtl' : '');
       this.root.dir = opts.rtl ? 'rtl' : 'ltr';
       this.root.style.setProperty('--rk-font-scale', String(clamp(opts.fontScale || 1, 0.8, 1.8)));
@@ -1724,7 +1728,9 @@
       case 'SearchImage':
         out = renderMedia(node, props, ctx);
         break;
-      case 'Slider': out = renderSlider(node, props, ctx); break;
+      case 'Slider': out = renderSliderControl(node, props, ctx, null); break;
+      case 'DiscreteSlider': out = renderSliderControl(node, props, ctx, 'discrete'); break;
+      case 'ContinuousSlider': out = renderSliderControl(node, props, ctx, 'continuous'); break;
       case 'Segmented': out = renderSegmented(node, props, ctx); break;
       case 'Button': out = renderButton(node, props, ctx); break;
       case 'Stepper': out = renderStepper(node, props, ctx); break;
@@ -1735,10 +1741,10 @@
       case 'Stat': out = renderStat(props, ctx); break;
       case 'Flow':
       case 'Tree':
-        out = renderFlow(node, props, ctx);
+        out = NS.Viz.renderFlow(node, props, ctx);
         break;
-      case 'Sequence': out = renderSequence(node, props, ctx); break;
-      case 'Plot': out = renderPlot(node, props, ctx); break;
+      case 'Sequence': out = NS.Viz.renderSequence(node, props, ctx); break;
+      case 'Plot': out = NS.Viz.renderPlot(node, props, ctx); break;
       case 'Chart': out = renderChart(props, ctx, node); break;
       case 'DataTable': out = renderDataTable(props, ctx); break;
       case 'SourceList': out = renderSourceList(props, ctx); break;
@@ -1791,6 +1797,10 @@
     const inner = h('div', 'rk-card-inner');
     inner.style.padding = px(pad);
     inner.style.gap = px(gap);
+    const cardAlign = props.align != null ? String(props.align).toLowerCase() : '';
+    if (cardAlign === 'center') inner.style.alignItems = 'center';
+    else if (cardAlign === 'end' || cardAlign === 'right') inner.style.alignItems = 'flex-end';
+    else if (cardAlign === 'start' || cardAlign === 'left') inner.style.alignItems = 'flex-start';
     if (clickExpr != null || exportable || ctx.hasExportHandler) inner.classList.add('rk-card-clickable');
     const exportPng = () => {
       if (ctx.onExportPng) ctx.onExportPng();
@@ -1849,6 +1859,7 @@
     const hasBorder = Expr.isTruthy(props.border);
     const isRow = props.direction != null && String(props.direction).toLowerCase() === 'row';
     const wrap = Expr.isTruthy(props.wrap);
+    const clickExpr = findHandlerExpr(node, 'click');
     const box = h('div', 'rk-box');
     box.style.borderRadius = px(rad);
     const palette = ctx.palette;
@@ -1861,8 +1872,19 @@
     }
     if (hasBorder && bg !== 'surface') box.classList.add('rk-bordered');
     if (pad > 0) box.style.padding = px(pad);
+    if (clickExpr != null) {
+      box.style.cursor = 'pointer';
+      box.setAttribute('role', 'button');
+      box.setAttribute('tabindex', '0');
+      box.addEventListener('click', (ev) => {
+        if (ev.target && ev.target.closest && ev.target.closest('button,input,select,a,[data-rk-action]')) return;
+        ctx.surface.runHandler(clickExpr, ctx.scope, null, 'USER_GESTURE', ctx.onExportPng);
+        ctx.requestRender();
+      });
+    }
     const boxBorderInset = (bg === 'surface' || hasBorder) ? 2 : 0;
     const childCtx = Object.assign({}, ctx, { width: Math.max(120, ctx.width - boxBorderInset - pad * 2) });
+    const boxAlign = props.align != null ? String(props.align).toLowerCase() : '';
     if (isRow) {
       box.classList.add('rk-row');
       box.style.gap = px(gap);
@@ -1870,11 +1892,15 @@
       const justify = props.justify != null ? String(props.justify).toLowerCase() : 'start';
       box.style.justifyContent = justify === 'between' || justify === 'space-between' ? 'space-between' :
         justify === 'center' ? 'center' : justify === 'end' ? 'flex-end' : 'flex-start';
-      box.style.alignItems = 'center';
+      box.style.alignItems = boxAlign === 'start' || boxAlign === 'top' ? 'flex-start' :
+        boxAlign === 'end' || boxAlign === 'bottom' ? 'flex-end' : 'center';
       renderRowEntries(box, node.children, childCtx, wrap);
     } else {
       box.classList.add('rk-column');
       box.style.gap = px(gap);
+      if (boxAlign === 'center') box.style.alignItems = 'center';
+      else if (boxAlign === 'end' || boxAlign === 'right') box.style.alignItems = 'flex-end';
+      else if (boxAlign === 'start' || boxAlign === 'left') box.style.alignItems = 'flex-start';
       renderBlockSequence(box, node.children, Object.assign({}, childCtx, { inRow: false }));
     }
     return box;
@@ -1923,6 +1949,7 @@
     const wrap = Expr.isTruthy(props.wrap);
     const justify = props.justify != null ? String(props.justify).toLowerCase() : 'start';
     const align = props.align != null ? String(props.align).toLowerCase() : 'center';
+    const clickExpr = findHandlerExpr(node, 'click');
     const row = h('div', 'rk-row');
     row.style.gap = px(gap);
     row.style.flexWrap = 'wrap';
@@ -1930,6 +1957,16 @@
       justify === 'center' ? 'center' : justify === 'end' ? 'flex-end' : 'flex-start';
     row.style.alignItems = align === 'start' || align === 'top' ? 'flex-start' :
       align === 'end' || align === 'bottom' ? 'flex-end' : 'center';
+    if (clickExpr != null) {
+      row.style.cursor = 'pointer';
+      row.setAttribute('role', 'button');
+      row.setAttribute('tabindex', '0');
+      row.addEventListener('click', (ev) => {
+        if (ev.target && ev.target.closest && ev.target.closest('button,input,select,a,[data-rk-action]')) return;
+        ctx.surface.runHandler(clickExpr, ctx.scope, null, 'USER_GESTURE', ctx.onExportPng);
+        ctx.requestRender();
+      });
+    }
     renderRowEntries(row, node.children, ctx, wrap);
     return row;
   }
@@ -2237,68 +2274,332 @@
     return row;
   }
 
-  function renderSlider(node, props, ctx) {
-    const model = NumberRange.resolveRikkaSliderModel(props);
+  function renderSliderControl(node, props, ctx, forcedKind) {
+    const onWarn = (msg) => { if (ctx.surface && ctx.surface.warnRuntime) ctx.surface.warnRuntime(msg); };
+    const model = NumberRange.resolveRikkaSliderModel(props, forcedKind, onWarn);
+    const isContinuous = model.isContinuous;
     const range = model.range;
-    const step = model.step;
-    const curVal = model.current;
+    const isInterval = model.isInterval;
     const label = props.label != null ? String(props.label) : '';
     const unit = props.unit != null ? String(props.unit) : '';
-    const valueText = props.valueText != null ? String(props.valueText) : (Expr.formatNum(curVal) + unit);
+    const fmtVal = (v) => (NS.Viz && NS.Viz.plotFormat ? NS.Viz.plotFormat(v, 'auto') : Expr.formatNum(v));
+    const bounds = model.bounds || { code: '[]', leftOpen: false, rightOpen: false };
+    const leftBrk = bounds.leftOpen ? '(' : '[';
+    const rightBrk = bounds.rightOpen ? ')' : ']';
+    const defaultText = isInterval
+      ? (isContinuous || props.bounds != null
+        ? leftBrk + fmtVal(model.currentRange[0]) + ', ' + fmtVal(model.currentRange[1]) + rightBrk + unit
+        : fmtVal(model.currentRange[0]) + ' ~ ' + fmtVal(model.currentRange[1]) + unit)
+      : Expr.formatNum(model.current) + unit;
+    const valueText = props.valueText != null ? String(props.valueText) : defaultText;
     const bindExpr = findBindExpr(node, 'value');
+    const bindBoundsExpr = findBindExpr(node, 'bounds');
     const onChangeExpr = findHandlerExpr(node, 'change');
-    const disabled = bindExpr == null && onChangeExpr == null;
-    const commitValue = (next) => {
-      const rounded = model.resolveWrite(next);
-      if (rounded == null) return;
-      if (bindExpr != null) ctx.surface.writeBinding(bindExpr, rounded, ctx.scope);
-      if (onChangeExpr != null) ctx.surface.runHandler(onChangeExpr, ctx.scope, rounded);
+    const disabled = bindExpr == null && onChangeExpr == null && bindBoundsExpr == null;
+    const allowPan = props.pan !== false;
+
+    const commitBounds = (nextLeftOpen, nextRightOpen) => {
+      const code = (nextLeftOpen ? '(' : '[') + (nextRightOpen ? ')' : ']');
+      if (bindBoundsExpr != null) ctx.surface.writeBinding(bindBoundsExpr, code, ctx.scope);
       ctx.requestRender();
     };
-    const col = h('div', 'rk-control rk-slider');
+
+    const commitScalar = (next, snapRadiusFrac) => {
+      const resolved = model.resolveWrite(next, snapRadiusFrac ? { snapRadiusFrac } : null);
+      if (resolved == null) return;
+      if (bindExpr != null) ctx.surface.writeBinding(bindExpr, resolved, ctx.scope);
+      if (onChangeExpr != null) ctx.surface.runHandler(onChangeExpr, ctx.scope, resolved);
+      ctx.requestRender();
+    };
+    const commitInterval = (a, b, anchor, snapRadiusFrac) => {
+      const pair = model.resolveIntervalWrite(a, b, anchor, snapRadiusFrac ? { snapRadiusFrac } : null);
+      if (!pair) return;
+      if (bindExpr != null) ctx.surface.writeBinding(bindExpr, pair, ctx.scope);
+      if (onChangeExpr != null) ctx.surface.runHandler(onChangeExpr, ctx.scope, pair);
+      ctx.requestRender();
+    };
+    const commitExactInterval = (pair) => {
+      if (!pair || pair.length !== 2) return;
+      if (bindExpr != null) ctx.surface.writeBinding(bindExpr, pair, ctx.scope);
+      if (onChangeExpr != null) ctx.surface.runHandler(onChangeExpr, ctx.scope, pair);
+      ctx.requestRender();
+    };
+
+    const col = h('div', 'rk-control rk-slider rk-slider-' + model.mode + (isInterval ? ' rk-slider-interval' : '') + (disabled ? ' is-disabled' : ''));
     const header = h('div', 'rk-slider-header');
     const labelEl = h('div', 'rk-slider-label');
     if (label !== '') {
-      renderInlineMathText(labelEl, label, { wrap: 'span', style: { fontSize: fontSizePx(13, ctx) } });
+      renderInlineMathText(labelEl, label, { wrap: 'span', style: { fontSize: fontSizePx(12.5, ctx) } });
     }
-    const pill = h('span', 'rk-value-pill', null, valueText);
-    pill.style.fontSize = fontSizePx(12.5, ctx);
+    const pill = h('span', 'rk-value-pill' + (isInterval && bindBoundsExpr != null ? ' has-brk' : ''));
+    pill.style.fontSize = fontSizePx(12, ctx);
+    if (isInterval && bindBoundsExpr != null && props.valueText == null) {
+      const lBtn = h('button', 'rk-sl-brk' + (bounds.leftOpen ? ' is-open' : ''), null, leftBrk);
+      lBtn.type = 'button';
+      lBtn.title = bounds.leftOpen ? '左开（点击切为左闭）' : '左闭（点击切为左开）';
+      lBtn.addEventListener('click', (ev) => { ev.stopPropagation(); commitBounds(!bounds.leftOpen, bounds.rightOpen); });
+      const mid = h('span', 'rk-sl-mid', null, fmtVal(model.currentRange[0]) + ', ' + fmtVal(model.currentRange[1]));
+      const rBtn = h('button', 'rk-sl-brk' + (bounds.rightOpen ? ' is-open' : ''), null, rightBrk);
+      rBtn.type = 'button';
+      rBtn.title = bounds.rightOpen ? '右开（点击切为右闭）' : '右闭（点击切为右开）';
+      rBtn.addEventListener('click', (ev) => { ev.stopPropagation(); commitBounds(bounds.leftOpen, !bounds.rightOpen); });
+      pill.append(lBtn, mid, rBtn);
+      if (unit) pill.appendChild(document.createTextNode(unit));
+    } else {
+      pill.textContent = valueText;
+    }
     header.appendChild(labelEl);
     header.appendChild(pill);
     col.appendChild(header);
-    const input = document.createElement('input');
-    input.type = 'range';
-    input.className = 'rk-range';
-    input.min = String(range.min);
-    input.max = String(range.max);
-    input.step = String(step);
-    input.value = String(curVal);
-    input.disabled = disabled;
-    input.setAttribute('aria-label', label || 'slider');
-    input.setAttribute('aria-valuetext', valueText);
-    input.addEventListener('input', () => {
-      commitValue(Number(input.value));
-    });
-    col.appendChild(input);
-    const marks = Array.isArray(props.marks) ? props.marks : [];
+
+    // Compact custom slim track + 14px circular thumb(s)
+    const trackWrap = h('div', 'rk-sl-wrap');
+    const rail = h('div', 'rk-sl-rail');
+    const fill = h('div', 'rk-sl-fill');
+    const fStart = isInterval ? model.fracOf(model.currentRange[0]) : 0;
+    const fEnd = isInterval ? model.fracOf(model.currentRange[1]) : model.fracOf(model.current);
+    fill.style.left = (fStart * 100).toFixed(3) + '%';
+    fill.style.width = Math.max(0, (fEnd - fStart) * 100).toFixed(3) + '%';
+    if (isInterval && allowPan && !disabled) fill.classList.add('pannable');
+    rail.appendChild(fill);
+
+    // Forbidden intervals & isolated forbidden points (from fit={v => ...})
+    if ((model.forbiddenRanges && model.forbiddenRanges.length > 0) ||
+      (model.forbiddenPoints && model.forbiddenPoints.length > 0)) {
+      const fLayer = h('div', 'rk-sl-forbid-layer');
+      for (const [fA, fB] of model.forbiddenRanges || []) {
+        const seg = h('span', 'rk-sl-forbid-range');
+        seg.style.left = (fA * 100).toFixed(3) + '%';
+        seg.style.width = Math.max(0.8, (fB - fA) * 100).toFixed(3) + '%';
+        seg.title = '禁选区间';
+        fLayer.appendChild(seg);
+      }
+      for (const fp of model.forbiddenPoints || []) {
+        const pt = h('span', 'rk-sl-forbid-pt');
+        pt.style.left = (fp.frac * 100).toFixed(3) + '%';
+        pt.title = '禁选点 (' + fmtVal(fp.value) + ')';
+        fLayer.appendChild(pt);
+      }
+      rail.appendChild(fLayer);
+    }
+
+    // Subtle micro-ticks ONLY for discrete sliders with <= 20 steps
+    if (!isContinuous && model.tickCount >= 2 && model.tickCount <= 20) {
+      const ticks = h('div', 'rk-sl-ticks');
+      for (let i = 0; i <= model.tickCount; i++) {
+        const f = i / model.tickCount;
+        const dot = h('span', 'rk-sl-dot' + (f >= fStart - 1e-6 && f <= fEnd + 1e-6 ? ' on' : ''));
+        dot.style.left = (f * 100).toFixed(3) + '%';
+        ticks.appendChild(dot);
+      }
+      rail.appendChild(ticks);
+    }
+
+    // Subtle snap / pole markers (poles are displayed but do NOT snap!)
+    const snaps = Array.isArray(model.snaps) ? model.snaps : [];
+    const snappedA = model.snapAt ? (isInterval ? model.snapAt(model.currentRange[0]) : null) : null;
+    const snappedB = model.snapAt ? (isInterval ? model.snapAt(model.currentRange[1]) : model.snapAt(model.current)) : null;
+    if (snaps.length > 0) {
+      const snapLayer = h('div', 'rk-sl-snaps');
+      for (const sp of snaps) {
+        const sf = model.fracOf(sp.value);
+        const onFill = sf >= fStart - 1e-6 && sf <= fEnd + 1e-6;
+        const hit = (snappedA && snappedA.value === sp.value) || (snappedB && snappedB.value === sp.value);
+        const mk = h('span', 'rk-sl-snap is-' + sp.kind + (onFill ? ' on' : '') + (hit ? ' hit' : ''));
+        mk.style.left = (sf * 100).toFixed(3) + '%';
+        const suffix = sp.kind === 'pole' ? ' · 极点不吸附' : '';
+        if (sp.label || suffix) mk.title = (sp.label || '特征点') + ' (' + fmtVal(sp.value) + ')' + suffix;
+        snapLayer.appendChild(mk);
+      }
+      rail.appendChild(snapLayer);
+    }
+    trackWrap.appendChild(rail);
+
+    const makeThumb = (which, frac, cur, ariaTitle, isOpen, snapped) => {
+      const th = h('div', 'rk-sl-thumb' + (isOpen ? ' is-open' : ' is-closed') + (snapped ? ' is-snapped is-snap-' + snapped.kind : ''));
+      th.style.left = (frac * 100).toFixed(3) + '%';
+      th.setAttribute('role', 'slider');
+      th.setAttribute('tabindex', disabled ? '-1' : '0');
+      th.setAttribute('aria-label', ariaTitle + (isInterval ? (isOpen ? '（开端点，不含）' : '（闭端点，包含）') : '') + (snapped && snapped.label ? ' · 吸附 ' + snapped.label : ''));
+      th.setAttribute('aria-valuemin', String(range.min));
+      th.setAttribute('aria-valuemax', String(range.max));
+      th.setAttribute('aria-valuenow', String(cur));
+      th.setAttribute('aria-valuetext', valueText);
+      th.setAttribute('data-rk-focus', ctx.path + ':sl:' + which);
+      if (!disabled) {
+        th.addEventListener('keydown', (ev) => {
+          const dir = ev.key === 'ArrowRight' || ev.key === 'ArrowUp' ? 1 : ev.key === 'ArrowLeft' || ev.key === 'ArrowDown' ? -1 : 0;
+          if (!dir && ev.key !== 'Home' && ev.key !== 'End') return;
+          ev.preventDefault();
+          const mult = ev.shiftKey ? 10 : 1;
+          if (isInterval) {
+            const [a, b] = model.currentRange;
+            const deltaF = isContinuous ? dir * 0.01 * mult : 0;
+            if (ev.key === 'Home') commitInterval(which === 'start' ? range.min : a, which === 'end' ? range.min : b, which);
+            else if (ev.key === 'End') commitInterval(which === 'start' ? range.max : a, which === 'end' ? range.max : b, which);
+            else if (isContinuous) {
+              if (which === 'start') commitInterval(model.valAt(model.fracOf(a) + deltaF), b, 'start');
+              else commitInterval(a, model.valAt(model.fracOf(b) + deltaF), 'end');
+            } else {
+              if (which === 'start') commitInterval(a + dir * model.step * mult, b, 'start');
+              else commitInterval(a, b + dir * model.step * mult, 'end');
+            }
+          } else {
+            if (ev.key === 'Home') commitScalar(range.min);
+            else if (ev.key === 'End') commitScalar(range.max);
+            else if (isContinuous) commitScalar(model.valAt(model.fracOf(model.current) + dir * 0.01 * mult));
+            else commitScalar(model.current + dir * model.step * mult);
+          }
+        });
+      }
+      return th;
+    };
+
+    if (isInterval) {
+      rail.appendChild(makeThumb('start', fStart, model.currentRange[0], (label || '区间') + ' 起点', bounds.leftOpen, snappedA));
+      rail.appendChild(makeThumb('end', fEnd, model.currentRange[1], (label || '区间') + ' 终点', bounds.rightOpen, snappedB));
+    } else {
+      rail.appendChild(makeThumb('single', fEnd, model.current, label || 'slider', false, snappedB));
+    }
+
+    if (!disabled) {
+      trackWrap.addEventListener('pointerdown', (ev) => {
+        if (ev.button != null && ev.button !== 0) return;
+        ev.preventDefault();
+        const rect = rail.getBoundingClientRect();
+        if (rect.width <= 0) return;
+        const fracAt = (clientX) => Math.max(0, Math.min(1, (clientX - rect.left) / rect.width));
+        const snapRad = Math.max(0.01, Math.min(0.022, 5.5 / rect.width));
+        const downF = fracAt(ev.clientX);
+        if (!isInterval) {
+          const apply = (e) => {
+            const raw = model.valAt(fracAt(e.clientX));
+            commitScalar(raw, snaps.length > 0 ? snapRad : 0);
+          };
+          apply(ev);
+          const stop = () => {
+            root.removeEventListener('pointermove', apply);
+            root.removeEventListener('pointerup', stop);
+            root.removeEventListener('pointercancel', stop);
+          };
+          root.addEventListener('pointermove', apply);
+          root.addEventListener('pointerup', stop);
+          root.addEventListener('pointercancel', stop);
+        } else {
+          const initPair = model.currentRange.slice();
+          const dStartPx = Math.abs((downF - fStart) * rect.width);
+          const dEndPx = Math.abs((downF - fEnd) * rect.width);
+          const gapPx = (fEnd - fStart) * rect.width;
+          let dragMode = null;
+          if (dStartPx <= 16 && dEndPx <= 16 && gapPx < 24) {
+            dragMode = 'pending';
+          } else if (dStartPx <= 16 && dStartPx <= dEndPx) {
+            dragMode = 'start';
+          } else if (dEndPx <= 16) {
+            dragMode = 'end';
+          } else if (allowPan && downF > fStart && downF < fEnd && gapPx >= 28) {
+            dragMode = 'pan';
+          } else {
+            dragMode = dStartPx <= dEndPx ? 'start' : 'end';
+          }
+          const downX = ev.clientX;
+          const move = (e) => {
+            const curF = fracAt(e.clientX);
+            if (dragMode === 'pending') {
+              if (Math.abs(e.clientX - downX) < 3) return;
+              dragMode = e.clientX < downX ? 'start' : 'end';
+            }
+            if (dragMode === 'pan') {
+              let nextPair = model.panInterval(initPair, curF - downF);
+              if (!nextPair) return;
+              if (snaps.length > 0 && model.applySnap) {
+                const tight = snapRad * 0.55;
+                const sA = model.applySnap(nextPair[0], tight);
+                const sB = model.applySnap(nextPair[1], tight);
+                if (sA.snap) nextPair = model.panInterval(initPair, model.fracOf(sA.value) - model.fracOf(initPair[0])) || nextPair;
+                else if (sB.snap) nextPair = model.panInterval(initPair, model.fracOf(sB.value) - model.fracOf(initPair[1])) || nextPair;
+              }
+              commitExactInterval(nextPair);
+            } else if (dragMode === 'start') {
+              const raw = model.valAt(curF);
+              commitInterval(raw, initPair[1], 'start', snaps.length > 0 ? snapRad : 0);
+            } else {
+              const raw = model.valAt(curF);
+              commitInterval(initPair[0], raw, 'end', snaps.length > 0 ? snapRad : 0);
+            }
+          };
+          if (dragMode === 'start' || dragMode === 'end') move(ev);
+          const stop = () => {
+            root.removeEventListener('pointermove', move);
+            root.removeEventListener('pointerup', stop);
+            root.removeEventListener('pointercancel', stop);
+          };
+          root.addEventListener('pointermove', move);
+          root.addEventListener('pointerup', stop);
+          root.addEventListener('pointercancel', stop);
+        }
+      });
+    }
+    col.appendChild(trackWrap);
+
+    const hasPresets = Array.isArray(props.presets);
+    const rawMarks = hasPresets ? props.presets : Array.isArray(props.marks) ? props.marks : [];
     const safeMarks = [];
-    for (const m of marks) {
+    for (const m of rawMarks) {
       if (!m || typeof m !== 'object') continue;
-      const mv = Expr.toDouble(m.value);
-      if (!Number.isFinite(mv)) continue;
-      safeMarks.push({ value: mv, label: m.label != null ? String(m.label) : Expr.formatNum(mv) });
+      if (isInterval && Array.isArray(m.value) && m.value.length === 2) {
+        const a = Expr.toDouble(m.value[0]);
+        const b = Expr.toDouble(m.value[1]);
+        if (Number.isFinite(a) && Number.isFinite(b)) {
+          safeMarks.push({ pair: [a, b], label: m.label != null ? String(m.label) : fmtVal(a) + '~' + fmtVal(b) });
+        }
+      } else if (!isInterval) {
+        const mv = Expr.toDouble(m.value);
+        if (Number.isFinite(mv)) safeMarks.push({ value: mv, frac: model.fracOf(mv), label: m.label != null ? String(m.label) : Expr.formatNum(mv) });
+      }
     }
     if (safeMarks.length > 0) {
-      const marksRow = h('div', 'rk-slider-marks');
-      for (const mk of safeMarks) {
-        const active = Math.abs(curVal - mk.value) <= step / 2;
-        const chip = h('button', 'rk-mark' + (active ? ' active' : ''), null, mk.label);
-        chip.type = 'button';
-        chip.style.fontSize = fontSizePx(11.5, ctx);
-        chip.addEventListener('click', () => commitValue(mk.value));
-        marksRow.appendChild(chip);
+      // Single-value `marks` align to actual numeric coordinates along the track when labels fit without colliding.
+      const usePositionedMarks = !hasPresets && !isInterval && safeMarks.length >= 2 && safeMarks.length <= 6 &&
+        safeMarks.every((mk) => mk.label.length <= 10) && (() => {
+          const sorted = safeMarks.slice().sort((a, b) => a.frac - b.frac);
+          for (let i = 1; i < sorted.length; i++) {
+            if (sorted[i].frac - sorted[i - 1].frac < 0.14) return false;
+          }
+          return true;
+        })();
+      if (usePositionedMarks) {
+        const marksTrack = h('div', 'rk-slider-marks-positioned');
+        for (const mk of safeMarks) {
+          const active = Math.abs(model.current - mk.value) <= (isContinuous ? (range.max - range.min) * 0.008 : model.step / 2);
+          const btn = h('button', 'rk-mark-pos' + (active ? ' active' : '') + (mk.frac <= 0.06 ? ' at-start' : mk.frac >= 0.94 ? ' at-end' : ''), null, mk.label);
+          btn.type = 'button';
+          btn.style.left = (mk.frac * 100).toFixed(2) + '%';
+          btn.style.fontSize = fontSizePx(11, ctx);
+          btn.disabled = disabled;
+          btn.addEventListener('click', () => commitScalar(mk.value));
+          marksTrack.appendChild(btn);
+        }
+        col.appendChild(marksTrack);
+      } else {
+        const marksRow = h('div', 'rk-slider-marks');
+        for (const mk of safeMarks) {
+          const active = isInterval
+            ? Math.abs(model.fracOf(model.currentRange[0]) - model.fracOf(mk.pair[0])) < 0.015 &&
+              Math.abs(model.fracOf(model.currentRange[1]) - model.fracOf(mk.pair[1])) < 0.015
+            : Math.abs(model.current - mk.value) <= (isContinuous ? (range.max - range.min) * 0.008 : model.step / 2);
+          const chip = h('button', 'rk-mark' + (active ? ' active' : ''), null, mk.label);
+          chip.type = 'button';
+          chip.style.fontSize = fontSizePx(11, ctx);
+          chip.disabled = disabled;
+          chip.addEventListener('click', () => {
+            if (isInterval) commitInterval(mk.pair[0], mk.pair[1]);
+            else commitScalar(mk.value);
+          });
+          marksRow.appendChild(chip);
+        }
+        col.appendChild(marksRow);
       }
-      col.appendChild(marksRow);
     }
     return col;
   }
@@ -2423,15 +2724,16 @@
   }
 
   function renderStepper(node, props, ctx) {
-    const model = NumberRange.resolveRikkaStepperModel(props);
+    const onWarn = (msg) => { if (ctx.surface && ctx.surface.warnRuntime) ctx.surface.warnRuntime(msg); };
+    const model = NumberRange.resolveRikkaStepperModel(props, onWarn);
     const step = model.step;
     const curVal = model.current;
     const label = props.label != null ? String(props.label) : '';
     const unit = props.unit != null ? String(props.unit) : '';
     const bindExpr = findBindExpr(node, 'value');
     const changeExpr = findHandlerExpr(node, 'change');
-    const write = (next) => {
-      const rounded = model.resolveWrite(next);
+    const write = (next, dir) => {
+      const rounded = model.resolveWrite(next, dir);
       if (rounded == null) return;
       if (bindExpr != null) ctx.surface.writeBinding(bindExpr, rounded, ctx.scope);
       if (changeExpr != null) ctx.surface.runHandler(changeExpr, ctx.scope, rounded);
@@ -2446,7 +2748,7 @@
     dec.style.minWidth = '44px';
     dec.disabled = !model.canDecrease;
     dec.setAttribute('aria-label', label ? 'Decrease ' + label : 'Decrease');
-    dec.addEventListener('click', () => write(curVal - step));
+    dec.addEventListener('click', () => write(curVal - step, -1));
     const valueEl = h('span', 'rk-step-value', null, Expr.formatNum(curVal) + (unit !== '' ? ' ' + unit : ''));
     valueEl.style.fontSize = fontSizePx(13.5, ctx);
     const inc = h('button', 'rk-step-btn', null, '+');
@@ -2455,7 +2757,7 @@
     inc.style.minWidth = '44px';
     inc.disabled = !model.canIncrease;
     inc.setAttribute('aria-label', label ? 'Increase ' + label : 'Increase');
-    inc.addEventListener('click', () => write(curVal + step));
+    inc.addEventListener('click', () => write(curVal + step, 1));
     trailing.appendChild(dec);
     trailing.appendChild(valueEl);
     trailing.appendChild(inc);
@@ -2529,10 +2831,10 @@
     const title = props.title != null ? String(props.title) : '';
     const iconName = props.icon != null ? String(props.icon) : (
       tone === 'success' ? 'circle-check' : tone === 'warning' ? 'triangle-alert' :
-        tone === 'danger' ? 'circle-x' : tone === 'neutral' ? 'sparkles' : 'info'
+        tone === 'danger' ? 'circle-x' : (tone === 'neutral' || tone === 'accent') ? 'sparkles' : 'info'
     );
     const accent = tone === 'success' ? ctx.palette.success : tone === 'warning' ? ctx.palette.warning :
-      tone === 'danger' ? ctx.palette.danger : tone === 'neutral' ? ctx.palette.accent : ctx.palette.info;
+      tone === 'danger' ? ctx.palette.danger : (tone === 'neutral' || tone === 'accent') ? ctx.palette.accent : ctx.palette.info;
     const box = h('div', 'rk-callout');
     box.style.background = withAlpha(accent, ctx.dark ? 0.13 : 0.08);
     box.style.borderColor = withAlpha(accent, ctx.dark ? 0.34 : 0.25);
@@ -2590,10 +2892,13 @@
     const trend = props.trend != null ? String(props.trend).toLowerCase() : '';
     const caption = props.caption != null ? String(props.caption) : '';
     const iconName = props.icon != null ? String(props.icon) : null;
+    const toneStr = props.tone != null ? String(props.tone) : null;
+    const valColor = toneColor(toneStr, ctx.palette, ctx.palette.onSurface);
+    const iconTint = toneStr && !['default', 'muted', 'foreground'].includes(toneStr.toLowerCase()) ? valColor : ctx.palette.onSurfaceVariant;
     const col = h('div', 'rk-stat');
     if (label !== '' || iconName) {
       const lr = h('div', 'rk-stat-label-row');
-      if (iconName) lr.appendChild(iconElement(iconName, 14, ctx.palette.onSurfaceVariant, 'line'));
+      if (iconName) lr.appendChild(iconElement(iconName, 14, iconTint, 'line'));
       if (label !== '') {
         const l = h('span', 'rk-stat-label');
         renderInlineMathText(l, label, { wrap: 'span', style: { fontSize: fontSizePx(12, ctx), fontWeight: '500', color: ctx.palette.onSurfaceVariant } });
@@ -2602,7 +2907,7 @@
       col.appendChild(lr);
     }
     const val = h('div', 'rk-stat-value');
-    renderInlineMathText(val, valueText + (unit !== '' ? ' ' + unit : ''), { wrap: 'span', style: { fontSize: fontSizePx(22, ctx), fontWeight: '700', color: ctx.palette.onSurface, fontVariantNumeric: 'tabular-nums' } });
+    renderInlineMathText(val, valueText + (unit !== '' ? ' ' + unit : ''), { wrap: 'span', style: { fontSize: fontSizePx(22, ctx), fontWeight: '700', color: valColor, fontVariantNumeric: 'tabular-nums' } });
     col.appendChild(val);
     if (delta !== '' || caption !== '') {
       const foot = h('div', 'rk-stat-foot');
@@ -2667,12 +2972,19 @@
     if (Array.isArray(props.columns)) {
       rawCols = [];
       for (const c of props.columns) {
-        if (typeof c === 'string') rawCols.push({ key: c, label: c });
-        else if (c && typeof c === 'object' && c.key != null) rawCols.push({ key: String(c.key), label: c.label != null ? String(c.label) : String(c.key) });
+        if (typeof c === 'string') rawCols.push({ key: c, label: c, format: null, color: null });
+        else if (c && typeof c === 'object' && c.key != null) {
+          rawCols.push({
+            key: String(c.key),
+            label: c.label != null ? String(c.label) : String(c.key),
+            format: Expr.isPureArrow(c.format) ? c.format : null,
+            color: Expr.isPureArrow(c.color) || typeof c.color === 'string' ? c.color : null,
+          });
+        }
       }
     }
     if (!rawCols) {
-      rawCols = rawRows.length > 0 ? Object.keys(rawRows[0]).map((k) => ({ key: k, label: k })) : [];
+      rawCols = rawRows.length > 0 ? Object.keys(rawRows[0]).map((k) => ({ key: k, label: k, format: null, color: null })) : [];
     }
     if (rawCols.length === 0) return null;
     const sortable = props.sortable == null || Expr.isTruthy(props.sortable);
@@ -2756,11 +3068,40 @@
         const td = h('td');
         const raw = row[c.key];
         if (numericCols.has(c.key)) td.classList.add('rk-num');
-        if (typeof raw === 'boolean') {
+        let cellTone = null;
+        if (c.color != null) {
+          if (Expr.isPureArrow(c.color)) {
+            try {
+              const cr = Expr.withFreshStepBudget(() => c.color.call([raw, row]));
+              if (cr != null && String(cr).trim() !== '') cellTone = toneColor(cr, ctx.palette, null);
+            } catch (_) {}
+          } else {
+            cellTone = toneColor(c.color, ctx.palette, null);
+          }
+        }
+        let formatted = null;
+        if (c.format != null) {
+          try {
+            const fr = Expr.withFreshStepBudget(() => c.format.call([raw, row]));
+            const disp = Expr.displayValue(fr);
+            if (disp != null) formatted = disp;
+          } catch (_) {}
+        }
+        if (formatted != null) {
+          renderInlineMathText(td, formatted, {
+            wrap: 'span',
+            style: {
+              fontSize: fontSizePx(13, ctx),
+              color: cellTone || ctx.palette.onSurface,
+              fontVariantNumeric: 'tabular-nums',
+              fontWeight: cellTone ? '600' : (numericCols.has(c.key) ? '500' : '400'),
+            },
+          });
+        } else if (typeof raw === 'boolean') {
           const badge = h('span', 'rk-bool ' + (raw ? 'is-true' : 'is-false'));
           badge.style.fontSize = fontSizePx(13, ctx);
           const dot = h('span', 'rk-bool-dot');
-          dot.style.background = raw ? ctx.palette.success : ctx.palette.mutedForeground;
+          dot.style.background = cellTone || (raw ? ctx.palette.success : ctx.palette.mutedForeground);
           badge.appendChild(dot);
           badge.appendChild(h('span', null, null, raw ? '是' : '否'));
           td.appendChild(badge);
@@ -2774,9 +3115,9 @@
             wrap: 'span',
             style: {
               fontSize: fontSizePx(13, ctx),
-              color: ctx.palette.onSurface,
+              color: cellTone || ctx.palette.onSurface,
               fontVariantNumeric: 'tabular-nums',
-              fontWeight: numericCols.has(c.key) ? '500' : '400',
+              fontWeight: cellTone ? '600' : (numericCols.has(c.key) ? '500' : '400'),
             },
           });
         }
@@ -2951,21 +3292,42 @@
     const changeExpr = findHandlerExpr(node, 'change');
     const rawVal = props.value;
     const externalStr = rawVal == null ? '' : (typeof rawVal === 'number' ? Expr.formatNum(rawVal) : String(rawVal));
+    const fitFn = Expr.isPureArrow(props.fit) ? props.fit : null;
+    const onWarn = (msg) => { if (ctx.surface && ctx.surface.warnRuntime) ctx.surface.warnRuntime(msg); };
     const stateKey = ctx.path + ':textinput';
-    if (!ctx.localState.has(stateKey)) ctx.localState.set(stateKey, { text: externalStr, focused: false });
+    if (!ctx.localState.has(stateKey)) ctx.localState.set(stateKey, { text: externalStr, focused: false, invalid: false });
     const st = ctx.localState.get(stateKey);
     if (!st.focused) st.text = externalStr;
-    const emitText = (next) => {
+    const emitText = (next, applyFitNow) => {
       st.text = next;
+      st.invalid = false;
       let emitted;
       if (isNumber) {
         const cleaned = next.trim();
-        if (cleaned === '' || cleaned === '-' || cleaned === '.') return;
+        if (cleaned === '' || cleaned === '-' || cleaned === '.') {
+          if (applyFitNow && fitFn) {
+            st.text = externalStr;
+            st.invalid = true;
+            ctx.requestRender();
+          }
+          return;
+        }
         const parsed = Number(cleaned);
         if (!Number.isFinite(parsed)) return;
         emitted = parsed;
       } else {
         emitted = next;
+      }
+      if (applyFitNow && fitFn) {
+        const fitRes = NumberRange.evalTextFit(fitFn, emitted, isNumber, onWarn);
+        if (fitRes.rejected) {
+          st.text = externalStr;
+          st.invalid = true;
+          ctx.requestRender();
+          return;
+        }
+        emitted = fitRes.value;
+        st.text = typeof emitted === 'number' ? Expr.formatNum(emitted) : String(emitted);
       }
       if (bindExpr != null) ctx.surface.writeBinding(bindExpr, emitted, ctx.scope);
       if (changeExpr != null) ctx.surface.runHandler(changeExpr, ctx.scope, emitted);
@@ -2977,7 +3339,7 @@
       renderInlineMathText(lab, label, { wrap: 'span', style: { fontSize: fontSizePx(12.5, ctx), fontWeight: '500', color: ctx.palette.onSurfaceVariant } });
       col.appendChild(lab);
     }
-    const box = h('div', 'rk-textinput-box' + (st.focused ? ' focused' : ''));
+    const box = h('div', 'rk-textinput-box' + (st.focused ? ' focused' : '') + (st.invalid ? ' is-invalid' : ''));
     if (inputType === 'search') box.appendChild(iconElement('search', 15, ctx.palette.onSurfaceVariant, 'line'));
     if (prefix !== '') box.appendChild(h('span', 'rk-textinput-affix', null, prefix));
     const input = document.createElement('input');
@@ -2988,15 +3350,43 @@
     input.setAttribute('data-rk-focus', ctx.path);
     input.readOnly = bindExpr == null && changeExpr == null;
     if (isNumber) input.inputMode = 'decimal';
-    input.addEventListener('focus', () => { st.focused = true; });
-    input.addEventListener('blur', () => { st.focused = false; });
+    input.addEventListener('focus', () => {
+      st.focused = true;
+      st.invalid = false;
+      box.classList.remove('is-invalid');
+    });
+    input.addEventListener('blur', () => {
+      if (!st.focused) return;
+      st.focused = false;
+      if (fitFn) {
+        const cur = input.value;
+        queueMicrotask(() => {
+          if (!ctx.instance.destroyed) emitText(cur, true);
+        });
+      }
+    });
+    input.addEventListener('keydown', (ev) => {
+      if (ev.key === 'Enter' && fitFn) {
+        ev.preventDefault();
+        const cur = input.value;
+        st.focused = false;
+        queueMicrotask(() => {
+          if (!ctx.instance.destroyed) emitText(cur, true);
+        });
+      }
+    });
     input.addEventListener('input', () => {
       const raw = input.value;
       if (isNumber) {
-        if (raw === '' || /^-?\d*\.?\d*$/.test(raw)) emitText(raw);
-        else input.value = st.text;
+        if (raw === '' || /^-?\d*\.?\d*$/.test(raw)) {
+          if (fitFn) { st.text = raw; st.invalid = false; }
+          else emitText(raw, false);
+        } else {
+          input.value = st.text;
+        }
       } else {
-        emitText(raw);
+        if (fitFn) { st.text = raw; st.invalid = false; }
+        else emitText(raw, false);
       }
     });
     box.appendChild(input);
@@ -3006,7 +3396,7 @@
       clear.type = 'button';
       clear.setAttribute('aria-label', '清空文本');
       clear.appendChild(iconElement('x', 17, ctx.palette.onSurfaceVariant, 'line'));
-      clear.addEventListener('click', () => emitText(''));
+      clear.addEventListener('click', () => emitText('', !!fitFn));
       box.appendChild(clear);
     }
     col.appendChild(box);
@@ -3508,6 +3898,29 @@
       head.appendChild(unitEl);
     }
     col.appendChild(head);
+    const formatFn = Expr.isPureArrow(props.format) ? props.format : null;
+    const colorProp = Expr.isPureArrow(props.color) || typeof props.color === 'string' ? props.color : null;
+    const fmtChartVal = (v, lbl, seriesKey) => {
+      if (formatFn) {
+        try {
+          const out = Expr.withFreshStepBudget(() => formatFn.call([v, lbl, seriesKey]));
+          const d = Expr.displayValue(out);
+          if (d != null) return d;
+        } catch (_) {}
+      }
+      return Expr.formatNum(v) + unit;
+    };
+    const pointColor = (v, lbl, seriesKey, idx, fallback) => {
+      if (colorProp == null) return fallback;
+      if (Expr.isPureArrow(colorProp)) {
+        try {
+          const out = Expr.withFreshStepBudget(() => colorProp.call([v, lbl, seriesKey, idx]));
+          if (out != null && String(out).trim() !== '') return toneColor(out, ctx.palette, fallback);
+        } catch (_) {}
+        return fallback;
+      }
+      return toneColor(colorProp, ctx.palette, fallback);
+    };
     const goalRaw = props.goal != null ? Expr.toDouble(props.goal) : NaN;
     const goal = Number.isFinite(goalRaw) ? goalRaw : null;
     const goalLabel = props.goalLabel != null ? String(props.goalLabel) : null;
@@ -3522,10 +3935,11 @@
       const vals = h('span', 'rk-chart-active-vals');
       for (const s of parsed.series) {
         const v = s.values[active] != null ? s.values[active] : 0;
-        const fmt = Expr.formatNum(v) + unit;
+        const fmt = fmtChartVal(v, parsed.labels[active], s.key);
+        const dotColor = pointColor(v, parsed.labels[active], s.key, active, s.color);
         const chip = h('span', 'rk-chart-val');
         const dot = h('span', 'rk-legend-dot');
-        dot.style.background = s.color;
+        dot.style.background = dotColor;
         chip.appendChild(dot);
         chip.appendChild(h('span', null, null, parsed.series.length > 1 ? s.label + ': ' + fmt : fmt));
         vals.appendChild(chip);
@@ -3538,7 +3952,7 @@
       const dash = h('span', 'rk-goal-dash');
       dash.style.background = 'repeating-linear-gradient(90deg,' + ctx.palette.warning + ' 0 6px,transparent 6px 11px)';
       goalRow.appendChild(dash);
-      goalRow.appendChild(h('span', null, null, goalLabel != null && goalLabel.trim() !== '' ? goalLabel : ('目标 ' + formatCompactTick(goal) + unit)));
+      goalRow.appendChild(h('span', null, null, goalLabel != null && goalLabel.trim() !== '' ? goalLabel : ('目标 ' + (formatFn ? fmtChartVal(goal, '', '') : (formatCompactTick(goal) + unit)))));
       col.appendChild(goalRow);
     }
     const svg = svgEl('svg', { viewBox: '0 0 320 ' + chartHeight, width: '100%', height: '100%', preserveAspectRatio: 'none' });
@@ -3553,11 +3967,11 @@
       ctx.requestRender();
     };
     if (isRound) {
-      drawRoundChart(svg, parsed, normalizedType === 'pie', active, ctx.palette, selectIndex, W, H, fontScale);
+      drawRoundChart(svg, parsed, normalizedType === 'pie', active, ctx.palette, selectIndex, W, H, fontScale, pointColor, fmtChartVal);
     } else if (isRadar) {
       drawRadarChart(svg, parsed, active, ctx.palette, selectIndex, W, H, fontScale);
     } else {
-      drawCartesianChart(svg, isSpark ? 'spark' : normalizedType, isSpark, parsed, active, ctx.palette, goal, selectIndex, W, H, fontScale);
+      drawCartesianChart(svg, isSpark ? 'spark' : normalizedType, isSpark, parsed, active, ctx.palette, goal, selectIndex, W, H, fontScale, pointColor, formatFn ? fmtChartVal : null);
     }
     col.appendChild(svg);
     const showLegend = (parsed.series.length > 1 || isRound) && !isSpark;
@@ -3566,8 +3980,9 @@
       if (isRound) {
         const s = parsed.series[0];
         parsed.labels.forEach((lbl, idx) => {
-          const c = ctx.palette.chartColors[idx % ctx.palette.chartColors.length];
-          const v = Expr.formatNum(s.values[idx] != null ? s.values[idx] : 0) + unit;
+          const valNum = s.values[idx] != null ? s.values[idx] : 0;
+          const c = pointColor(valNum, lbl, s.key, idx, ctx.palette.chartColors[idx % ctx.palette.chartColors.length]);
+          const v = fmtChartVal(valNum, lbl, s.key);
           const item = h('span', 'rk-legend-item');
           const dot = h('span', 'rk-legend-dot');
           dot.style.background = c;
@@ -3591,7 +4006,7 @@
     return col;
   }
 
-  function drawCartesianChart(svg, type, isSpark, parsed, activeIndex, palette, goal, onSelect, W, H, fontScale) {
+  function drawCartesianChart(svg, type, isSpark, parsed, activeIndex, palette, goal, onSelect, W, H, fontScale, pointColor, fmtTickFn) {
     const fs = clamp(fontScale || 1, 0.8, 1.8);
     const count = parsed.labels.length;
     const isStackedBar = type === 'stacked-bar';
@@ -3637,7 +4052,8 @@
         const y = topPad + plotH * (1 - frac);
         svg.appendChild(svgEl('line', { x1: leftPad, y1: y, x2: leftPad + plotW, y2: y, stroke: withAlpha(palette.border, 0.55), 'stroke-width': 1 }));
         const tickVal = rawMin + span * frac;
-        svg.appendChild(svgText(leftPad - 6, y + tickFont * 0.34, formatCompactTick(tickVal), {
+        const tickTxt = fmtTickFn ? fmtTickFn(tickVal, '', '') : formatCompactTick(tickVal);
+        svg.appendChild(svgText(leftPad - 6, y + tickFont * 0.34, tickTxt, {
           'text-anchor': 'end', 'font-size': tickFont, fill: palette.mutedForeground,
         }));
       }
@@ -3672,7 +4088,8 @@
             segBot = yFor(negAcc);
           }
           const hgt = Math.max(2, segBot - segTop);
-          const col = dim ? withAlpha(s.color, 0.45) : s.color;
+          const baseCol = pointColor ? pointColor(v, parsed.labels[i], s.key, i, s.color) : s.color;
+          const col = dim ? withAlpha(baseCol, 0.45) : baseCol;
           const r = sIdx === lastPosIdx ? 4 : 1;
           svg.appendChild(svgEl('path', {
             d: roundRectPath(bx, segTop, barW, hgt, r),
@@ -3696,7 +4113,8 @@
           const hgt = Math.max(2, botY - topY);
           const bx = groupX + sIdx * singleBarW;
           const dim = activeIndex != null && activeIndex !== i;
-          const col = dim ? withAlpha(s.color, 0.45) : s.color;
+          const baseCol = pointColor ? pointColor(v, parsed.labels[i], s.key, i, s.color) : s.color;
+          const col = dim ? withAlpha(baseCol, 0.45) : baseCol;
           svg.appendChild(svgEl('path', {
             d: roundRectPath(bx, topY, Math.max(2, singleBarW - 2), hgt, 4),
             fill: col,
@@ -3735,7 +4153,9 @@
         svg.appendChild(svgEl('path', { d, fill: 'none', stroke: s.color, 'stroke-width': 2.4, 'stroke-linecap': 'round', 'stroke-linejoin': 'round' }));
         if (!isSpark && count <= 24) {
           pts.forEach((pt, idx) => {
-            svg.appendChild(svgEl('circle', { cx: pt.x, cy: pt.y, r: activeIndex === idx ? 5 : 3, fill: s.color }));
+            const v = s.values[idx] != null ? s.values[idx] : 0;
+            const pCol = pointColor ? pointColor(v, parsed.labels[idx], s.key, idx, s.color) : s.color;
+            svg.appendChild(svgEl('circle', { cx: pt.x, cy: pt.y, r: activeIndex === idx ? 5 : 3.2, fill: pCol }));
           });
         }
       }
@@ -3750,13 +4170,36 @@
     }
     if (!isSpark && count > 0) {
       const step = Math.max(1, Math.floor((count + 4) / 5));
+      const slotW = isBar ? (plotW / Math.max(1, count)) : (count > 1 ? (plotW * step) / (count - 1) : plotW);
+      const maxUnits = isBar
+        ? Math.max(4.5, (slotW - 4) / Math.max(8, axisFont))
+        : Math.max(4.5, 8 / fs);
+      const trimLabel = (text) => {
+        const s = String(text == null ? '' : text);
+        let units = 0;
+        let out = '';
+        for (const ch of s) {
+          const w = ch.charCodeAt(0) > 127 ? 1.0 : 0.58;
+          if (units + w > maxUnits) {
+            // Trim trailing chars to leave room for ellipsis
+            while (out.length > 1 && units + 0.7 > maxUnits) {
+              const last = out.slice(-1);
+              units -= last.charCodeAt(0) > 127 ? 1.0 : 0.58;
+              out = out.slice(0, -1);
+            }
+            return out + '…';
+          }
+          out += ch;
+          units += w;
+        }
+        return s;
+      };
       for (let i = 0; i < count; i += step) {
         let x;
         if (isBar) x = leftPad + (i + 0.5) * (plotW / count);
         else if (count === 1) x = leftPad + plotW / 2;
         else x = leftPad + plotW * i / (count - 1);
-        const maxXChars = Math.max(4, Math.round(8 / fs));
-        const lbl = parsed.labels[i].length > maxXChars ? parsed.labels[i].slice(0, maxXChars - 1) + '…' : parsed.labels[i];
+        const lbl = trimLabel(parsed.labels[i]);
         svg.appendChild(svgText(x, H - 4, lbl, {
           'text-anchor': 'middle', 'font-size': axisFont, fill: palette.mutedForeground,
         }));
@@ -3794,7 +4237,7 @@
       ' L ' + ix1 + ' ' + iy1 + ' A ' + rInner + ' ' + rInner + ' 0 ' + large + ' 0 ' + ix0 + ' ' + iy0 + ' Z';
   }
 
-  function drawRoundChart(svg, parsed, isPie, activeIndex, palette, onSelect, W, H, fontScale) {
+  function drawRoundChart(svg, parsed, isPie, activeIndex, palette, onSelect, W, H, fontScale, pointColor, fmtChartVal) {
     const fs = clamp(fontScale || 1, 0.8, 1.8);
     const series = parsed.series[0];
     const positiveVals = series.values.map((v) => (Number.isFinite(v) && v > 0 ? v : 0));
@@ -3811,7 +4254,8 @@
     let startAngle = -90;
     positiveVals.forEach((v, i) => {
       const sweep = v / total * 360;
-      const c = palette.chartColors[i % palette.chartColors.length];
+      const baseC = palette.chartColors[i % palette.chartColors.length];
+      const c = pointColor ? pointColor(v, parsed.labels[i], series.key, i, baseC) : baseC;
       const col = activeIndex != null && activeIndex !== i ? withAlpha(c, 0.42) : c;
       const gapDeg = isPie ? 0 : 1.5;
       const endAngle = startAngle + Math.max(0.5, sweep - gapDeg);
@@ -3822,7 +4266,9 @@
     });
     if (!isPie) {
       const hasActive = activeIndex != null && activeIndex < parsed.labels.length;
-      const centerText = hasActive ? Expr.formatNum(positiveVals[activeIndex]) : formatCompactTick(total);
+      const centerText = hasActive
+        ? (fmtChartVal ? fmtChartVal(positiveVals[activeIndex], parsed.labels[activeIndex], series.key) : Expr.formatNum(positiveVals[activeIndex]))
+        : formatCompactTick(total);
       const centerFont = 16 * fs;
       svg.appendChild(svgText(cx, cy + centerFont * 0.35, centerText, {
         'text-anchor': 'middle', 'font-size': centerFont, 'font-weight': 700, fill: palette.foreground,
@@ -3916,350 +4362,10 @@
     ctx.requestRender();
   }
 
-  function renderFlow(node, props, ctx) {
-    const graph = new Diagrams.FlowDiagram(props.nodes, props.edges);
-    if (graph.nodes.size === 0) return diagramFallback(props, ctx);
-    const stateKey = ctx.path + ':flow';
-    if (!ctx.localState.has(stateKey)) ctx.localState.set(stateKey, { selection: '', folded: new Set() });
-    const st = ctx.localState.get(stateKey);
-    const selected = Object.prototype.hasOwnProperty.call(props, 'selected')
-      ? Diagrams.diagramText(props.selected)
-      : st.selection;
-    const pathSet = new Set([...graph.ancestors(selected), selected]);
-    const tree = node.name === 'Tree' || String(props.layout || '') === 'tree';
-    const scale = Math.max(ctx.fontScale || 1, 1);
-    const maxColumns = clamp(Math.floor(ctx.width / (108 * scale)), 1, 4);
-    const layers = tree ? null : graph.layers(maxColumns);
-    const wrap = h('div', 'rk-flow');
-    const item = (id, modifierCls) => {
-      const active = pathSet.has(id);
-      const incoming = layers == null ? (graph.parent.has(id) ? [graph.parent.get(id)] : []) : (graph.incoming.get(id) || []);
-      const links = incoming.map((e) => {
-        const fromLabel = graph.nodes.get(e.from) ? graph.nodes.get(e.from).label : '';
-        return [fromLabel, e.label && e.label.trim() !== '' ? e.label : null].filter(Boolean).join(' · ');
-      });
-      const label = graph.nodes.get(id).label;
-      const hasChildEdges = (graph.children.get(id) || []).some((e) => graph.parent.get(e.to) === e);
-      const el = h('div', 'rk-flow-item' + (active ? ' active' : '') + (modifierCls ? ' ' + modifierCls : '') + (layers == null && hasChildEdges ? ' rk-tree-parent' : ''));
-      el.setAttribute('aria-label', links.concat([label]).join(' → '));
-      el.setAttribute('aria-selected', id === selected ? 'true' : 'false');
-      const inner = h('div', 'rk-flow-item-inner');
-      inner.appendChild(h('div', 'rk-flow-label', null, label));
-      el.appendChild(inner);
-      if (layers == null && hasChildEdges) {
-        const foldBtn = h('button', 'rk-flow-fold', null, '');
-        foldBtn.type = 'button';
-        foldBtn.setAttribute('aria-label', label + ' ' + (st.folded.has(id) ? '展开' : '折叠'));
-        foldBtn.appendChild(iconElement(st.folded.has(id) ? 'chevron-right' : 'chevron-down', 18, ctx.palette.accent, 'line'));
-        foldBtn.addEventListener('click', (ev) => {
-          ev.stopPropagation();
-          if (st.folded.has(id)) st.folded.delete(id);
-          else st.folded.add(id);
-          ctx.requestRender();
-        });
-        el.appendChild(foldBtn);
-      }
-      el.addEventListener('click', () => {
-        st.selection = id;
-        emitDiagramValue(node, ctx, 'selected', id);
-      });
-      return el;
-    };
-    const col = h('div', 'rk-flow-column');
-    if (layers != null) {
-      layers.forEach((row, index) => {
-        if (index > 0) {
-          const prev = layers[index - 1];
-          const connHeight = 42;
-          const connWrap = h('div', 'rk-flow-conn');
-          const conn = svgEl('svg', { viewBox: '0 0 320 ' + connHeight, preserveAspectRatio: 'none' });
-          const labels = [];
-          row.forEach((target, j) => {
-            for (const edge of graph.incoming.get(target) || []) {
-              const fromPos = Math.max(0, prev.indexOf(edge.from));
-              const startX = (fromPos + 0.5) * 320 / prev.length;
-              const endX = (j + 0.5) * 320 / row.length;
-              const color = pathSet.has(edge.from) && pathSet.has(target) ? ctx.palette.accent : ctx.palette.mutedForeground;
-              drawSvgArrow(conn, startX, 0, endX, connHeight, color);
-              const edgeText = edge.label != null ? Diagrams.diagramText(edge.label) : '';
-              if (edgeText !== '') {
-                labels.push({ x: (startX + endX) / 2, dx: endX - startX, text: edgeText });
-              }
-            }
-          });
-          connWrap.appendChild(conn);
-          labels.forEach((lb, lbIdx) => {
-            const pill = h('span', 'rk-flow-conn-label', null, lb.text);
-            const pct = clamp(lb.x / 320 * 100, 4, 96);
-            pill.style.left = pct + '%';
-            let maxPct;
-            if (Math.abs(lb.dx) < 18) {
-              const placeLeft = pct > 55;
-              pill.style.top = '50%';
-              pill.style.transform = placeLeft ? 'translate(calc(-100% - 9px), -50%)' : 'translate(9px, -50%)';
-              maxPct = placeLeft ? pct - 6 : 94 - pct;
-            } else {
-              pill.style.top = labels.length > 1 ? ((lbIdx % 2) ? '74%' : '26%') : '24%';
-              pill.style.transform = 'translate(-50%, -50%)';
-              maxPct = 2 * Math.min(pct, 100 - pct) - 6;
-            }
-            pill.style.maxWidth = Math.max(20, Math.min(72, maxPct)) + '%';
-            connWrap.appendChild(pill);
-          });
-          col.appendChild(connWrap);
-        }
-        const rowEl = h('div', 'rk-flow-row');
-        row.forEach((id) => rowEl.appendChild(item(id, 'rk-flow-row-item')));
-        col.appendChild(rowEl);
-      });
-    } else {
-      for (const id of graph.order) {
-        const hidden = Array.from(graph.ancestors(id)).some((a) => st.folded.has(a));
-        if (hidden) continue;
-        const depth = graph.depths.get(id) || 0;
-        const inset = Math.min(depth * 18, ctx.width * 0.35);
-        const incomingLabels = [];
-        for (const e of graph.incoming.get(id) || []) {
-          if (e.label != null && e.label.trim() !== '') {
-            const fromLabel = graph.nodes.get(e.from) ? graph.nodes.get(e.from).label : e.from;
-            incomingLabels.push(fromLabel + ' · ' + e.label);
-          }
-        }
-        if (incomingLabels.length > 0) {
-          const note = h('div', 'rk-flow-outline-edge', null, incomingLabels.join(' / '));
-          note.style.paddingLeft = px(depth > 0 ? Math.max(0, inset - 12) + 14 : inset);
-          col.appendChild(note);
-        }
-        const row = h('div', 'rk-flow-outline');
-        row.style.paddingLeft = px(depth > 0 ? Math.max(0, inset - 12) : 0);
-        if (depth > 0) {
-          const elbow = h('span', 'rk-flow-elbow');
-          elbow.style.color = pathSet.has(id) ? ctx.palette.accent : ctx.palette.mutedForeground;
-          row.appendChild(elbow);
-        }
-        row.appendChild(item(id, 'rk-flow-outline-item'));
-        col.appendChild(row);
-      }
-    }
-    wrap.appendChild(col);
-    return wrap;
-  }
-
-  function drawSvgArrow(svg, x1, y1, x2, y2, color) {
-    const dx = x2 - x1;
-    const dy = y2 - y1;
-    const len = Math.sqrt(dx * dx + dy * dy);
-    if (len < 1) return;
-    const ux = dx / len;
-    const uy = dy / len;
-    const bx = x2 - ux * 6;
-    const by = y2 - uy * 6;
-    const nx = -uy * 3;
-    const ny = ux * 3;
-    svg.appendChild(svgEl('line', { x1, y1, x2, y2, stroke: color, 'stroke-width': 1.5 }));
-    svg.appendChild(svgEl('line', { x1: bx + nx, y1: by + ny, x2, y2, stroke: color, 'stroke-width': 1.5 }));
-    svg.appendChild(svgEl('line', { x1: bx - nx, y1: by - ny, x2, y2, stroke: color, 'stroke-width': 1.5 }));
-  }
-
-  function renderSequence(node, props, ctx) {
-    const model = Diagrams.buildSequence(props.participants, props.messages);
-    if (model.messages.length === 0) return diagramFallback(props, ctx);
-    const actors = model.actors;
-    const messages = model.messages;
-    const stateKey = ctx.path + ':sequence';
-    if (!ctx.localState.has(stateKey)) ctx.localState.set(stateKey, { index: -1, expanded: false });
-    const st = ctx.localState.get(stateKey);
-    let current = st.index;
-    if (typeof props.step === 'number' && Number.isFinite(props.step)) current = Math.trunc(props.step);
-    const scale = Math.max(ctx.fontScale || 1, 1);
-    const laneWidth = actors.length * 78 * scale;
-    const narrow = ctx.width < laneWidth;
-    const lanes = !narrow || st.expanded;
-    const col = h('div', 'rk-sequence');
-    if (narrow) {
-      const toggle = h('button', 'rk-text-btn rk-seq-toggle', null, st.expanded ? '列表视图' : '时序图视图');
-      toggle.type = 'button';
-      toggle.addEventListener('click', () => {
-        st.expanded = !st.expanded;
-        ctx.requestRender();
-      });
-      col.appendChild(toggle);
-    }
-    const panel = h('div', 'rk-seq-panel');
-    if (narrow && st.expanded) {
-      panel.setAttribute('data-scroll-x', '1');
-      panel.style.width = px(laneWidth);
-      panel.style.overflowX = 'auto';
-    }
-    if (lanes) {
-      const header = h('div', 'rk-seq-lanes');
-      for (const a of actors) header.appendChild(h('div', 'rk-seq-actor', null, a.label));
-      panel.appendChild(header);
-    }
-    const body = h('div', 'rk-seq-body');
-    if (lanes && actors.length > 0) {
-      const guide = h('div', 'rk-seq-guides');
-      for (let k = 0; k < actors.length; k++) {
-        const line = h('span', 'rk-seq-guide');
-        line.style.left = ((k + 0.5) / actors.length * 100) + '%';
-        guide.appendChild(line);
-      }
-      body.appendChild(guide);
-    }
-    const list = h('div', 'rk-seq-messages');
-    messages.forEach((msg, i) => {
-      const active = i === current;
-      const row = h('div', 'rk-seq-message' + (active ? ' active' : '') + (lanes ? ' rk-seq-message-lanes' : ''));
-      const fromIndex = model.laneIndices.get(msg.from);
-      const toIndex = model.laneIndices.get(msg.to);
-      const fromLabel = actors[fromIndex] ? actors[fromIndex].label : msg.from;
-      const toLabel = actors[toIndex] ? actors[toIndex].label : msg.to;
-      const route = fromLabel + ' → ' + toLabel;
-      row.setAttribute('aria-label', route + ': ' + msg.label);
-      row.setAttribute('aria-selected', active ? 'true' : 'false');
-      if (!lanes) row.appendChild(h('div', 'rk-seq-route', null, route));
-      const label = h('div', 'rk-seq-label', null, (i + 1) + '. ' + msg.label);
-      if (lanes && fromIndex != null && toIndex != null && actors.length > 0) {
-        const ax = (fromIndex + 0.5) * 320 / actors.length;
-        const bx = (toIndex + 0.5) * 320 / actors.length;
-        const selfLoop = fromIndex === toIndex;
-        const labelCenter = selfLoop ? ax + 8 : (ax + bx) / 2;
-        const labelPct = clamp(labelCenter / 320 * 100, 0, 100);
-        label.style.position = 'absolute';
-        label.style.top = '2px';
-        label.style.left = labelPct + '%';
-        label.style.transform = 'translateX(-50%)';
-        label.style.maxWidth = Math.max(20, Math.min(96, 2 * Math.min(labelPct, 100 - labelPct) - 4)) + '%';
-        row.appendChild(label);
-        const rowSvg = svgEl('svg', { class: 'rk-seq-arrow', viewBox: '0 0 320 40', preserveAspectRatio: 'none' });
-        rowSvg.style.width = '100%';
-        rowSvg.style.height = '40px';
-        rowSvg.style.marginTop = '18px';
-        const y = 28;
-        const color = active ? ctx.palette.accent : ctx.palette.mutedForeground;
-        if (selfLoop) {
-          const corner = ax + 16;
-          rowSvg.appendChild(svgEl('path', {
-            d: 'M ' + ax + ' ' + y + ' H ' + corner + ' V ' + (y + 9) + ' H ' + (ax + 4),
-            fill: 'none', stroke: color, 'stroke-width': 1.5,
-          }));
-        } else {
-          drawSvgArrow(rowSvg, ax, y, bx, y, color);
-        }
-        row.appendChild(rowSvg);
-      } else {
-        row.appendChild(label);
-      }
-      row.addEventListener('click', () => {
-        st.index = i;
-        emitDiagramValue(node, ctx, 'step', i);
-      });
-      list.appendChild(row);
-    });
-    body.appendChild(list);
-    panel.appendChild(body);
-    col.appendChild(panel);
-    return col;
-  }
-
-  function renderPlot(node, props, ctx) {
-    const model = Plot.buildPlot(props);
-    if (!model) return diagramFallback(props, ctx);
-    const palette = ctx.palette;
-    const colors = model.lines.map((line, i) => toneColor(line.color, palette, palette.chartColors[i % palette.chartColors.length]));
-    const stateKey = ctx.path + ':plot';
-    if (!ctx.localState.has(stateKey)) ctx.localState.set(stateKey, { probe: null });
-    const st = ctx.localState.get(stateKey);
-    let selected = null;
-    if (typeof props.x === 'number' && Number.isFinite(props.x) && Math.abs(props.x) <= 1e100) selected = props.x;
-    else if (st.probe != null) selected = st.probe;
-    if (selected != null) selected = clamp(selected, model.x.low, model.x.high);
-    const focusPoints = model.lines.map((line) => {
-      if (selected == null) return null;
-      let best = null;
-      for (const p of line.points) {
-        if (best == null || Math.abs(p.x - selected) < Math.abs(best.x - selected)) best = p;
-      }
-      return best;
-    });
-    const interactive = props.interactive !== false;
-    const heightRaw = typeof props.height === 'number' && Number.isFinite(props.height) && Math.abs(props.height) <= 1e100 ? props.height : 192;
-    const height = clamp(heightRaw, 100, 360);
-    const col = h('div', 'rk-plot');
-    const meta = h('div', 'rk-plot-meta', null,
-      'x [' + Plot.plotLabel(model.x.low) + ', ' + Plot.plotLabel(model.x.high) + '] · y [' +
-      Plot.plotLabel(model.y.low) + ', ' + Plot.plotLabel(model.y.high) + ']');
-    col.appendChild(meta);
-    const W = 320;
-    const H = height;
-    const svg = svgEl('svg', { viewBox: '0 0 ' + W + ' ' + H, width: '100%', height, preserveAspectRatio: 'none' });
-    svg.style.display = 'block';
-    svg.classList.add('rk-plot-canvas');
-    svg.setAttribute('aria-label', props.alt != null ? String(props.alt) : model.lines.map((l) => l.label).join(', '));
-    const px = (v) => model.x.fraction(v) * W;
-    const py = (v) => (1 - model.y.fraction(v)) * H;
-    if (props.grid !== false) {
-      for (let i = 0; i <= 4; i++) {
-        const x = W * i / 4;
-        const y = H * i / 4;
-        svg.appendChild(svgEl('line', { x1: x, y1: 0, x2: x, y2: H, stroke: palette.border, 'stroke-width': 1 }));
-        svg.appendChild(svgEl('line', { x1: 0, y1: y, x2: W, y2: y, stroke: palette.border, 'stroke-width': 1 }));
-      }
-    }
-    if (model.x.low <= 0 && model.x.high >= 0) {
-      svg.appendChild(svgEl('line', { x1: px(0), y1: 0, x2: px(0), y2: H, stroke: palette.mutedForeground, 'stroke-width': 1 }));
-    }
-    if (model.y.low <= 0 && model.y.high >= 0) {
-      svg.appendChild(svgEl('line', { x1: 0, y1: py(0), x2: W, y2: py(0), stroke: palette.mutedForeground, 'stroke-width': 1 }));
-    }
-    if (selected != null) {
-      svg.appendChild(svgEl('line', { x1: px(selected), y1: 0, x2: px(selected), y2: H, stroke: palette.mutedForeground, 'stroke-width': 1 }));
-    }
-    model.lines.forEach((line, i) => {
-      const focus = focusPoints[i];
-      let prev = null;
-      let d = '';
-      let penDown = false;
-      for (const p of line.points) {
-        const pt = p.y != null ? { x: px(p.x), y: py(p.y) } : null;
-        if (pt != null) {
-          if (prev != null) d += ' L ' + pt.x + ' ' + pt.y;
-          else d += ' M ' + pt.x + ' ' + pt.y;
-          if (p === focus || line.points.length <= 32 || prev == null) {
-            svg.appendChild(svgEl('circle', { cx: pt.x, cy: pt.y, r: p === focus ? 4 : 2, fill: colors[i] }));
-          }
-        }
-        prev = pt;
-      }
-      if (d !== '') {
-        svg.appendChild(svgEl('path', { d, fill: 'none', stroke: colors[i], 'stroke-width': 2, 'stroke-linecap': 'round', 'stroke-linejoin': 'round' }));
-      }
-    });
-    if (interactive) {
-      svg.style.cursor = 'crosshair';
-      svg.addEventListener('click', (ev) => {
-        const rect = svg.getBoundingClientRect();
-        if (rect.width <= 0) return;
-        const frac = clamp((ev.clientX - rect.left) / rect.width, 0, 1);
-        const value = model.x.value(frac);
-        st.probe = value;
-        emitDiagramValue(node, ctx, 'x', value);
-      });
-    }
-    col.appendChild(svg);
-    model.lines.forEach((line, i) => {
-      const point = focusPoints[i];
-      const rawLabel = line.label === 'y' ? '数据' : line.label;
-      const label = point == null ? rawLabel : rawLabel + '  (' + Plot.plotLabel(point.x) + ', ' + (point.y != null ? Plot.plotLabel(point.y) : '—') + ')';
-      const el = h('div', 'rk-plot-legend');
-      const dot = h('span', 'rk-plot-legend-dot');
-      dot.style.background = colors[i];
-      el.appendChild(dot);
-      el.appendChild(h('span', 'rk-plot-legend-text', null, label));
-      col.appendChild(el);
-    });
-    return col;
-  }
+  // Diagram and plot drawing lives in viz-render.js; it borrows these helpers from the surface renderer.
+  NS.Viz.install({
+    h, parseCssColor, withAlpha, toneColor, bestTextOn, iconElement, diagramFallback, emit: emitDiagramValue,
+  });
 
   // ===================== Media / Artifact / Legacy =====================
 
@@ -4551,13 +4657,86 @@
       svg.appendChild(defs);
     }
     const styleBase = svgStyleState();
-    drawSvgChildren(svg, node.children, ctx, ctx.scope, palette, gradients, styleBase, gradPrefix, svgProps);
+    const dragCtx = { svg, vb, hasDrag: false };
+    const rootDragExpr = findHandlerExpr(node, 'drag');
+    const rootClickExpr = findHandlerExpr(node, 'click');
+    if (rootDragExpr != null) {
+      dragCtx.hasDrag = true;
+      attachSvgDrag(svg, svg, vb, rootDragExpr, ctx.scope, ctx);
+    } else if (rootClickExpr != null) {
+      svg.style.cursor = 'pointer';
+      svg.addEventListener('click', () => {
+        ctx.surface.runHandler(rootClickExpr, ctx.scope);
+        ctx.requestRender();
+      });
+    }
+    drawSvgChildren(svg, node.children, ctx, ctx.scope, palette, gradients, styleBase, gradPrefix, svgProps, dragCtx);
+    if (dragCtx.hasDrag) {
+      svg.classList.add('rk-svg-draggable');
+      svg.style.touchAction = 'none';
+      svg.style.userSelect = 'none';
+    }
     wrap.appendChild(svg);
     if (ctx.streaming && !node.closed) wrap.appendChild(shimmerBar());
     return wrap;
   }
 
-  function drawSvgChildren(parent, nodes, ctx, scope, palette, gradients, parentStyle, gradPrefix, svgProps) {
+  function svgPointFromClient(rect, vb, clientX, clientY) {
+    const rw = Math.max(1, rect.width);
+    const rh = Math.max(1, rect.height);
+    const scale = Math.min(rw / vb[2], rh / vb[3]);
+    const drawW = vb[2] * scale;
+    const drawH = vb[3] * scale;
+    const offX = (rw - drawW) * 0.5;
+    const offY = (rh - drawH) * 0.5;
+    const x = vb[0] + ((clientX - rect.left - offX) / Math.max(1e-6, scale));
+    const y = vb[1] + ((clientY - rect.top - offY) / Math.max(1e-6, scale));
+    return {
+      x: Math.round(clamp(x, vb[0], vb[0] + vb[2]) * 1000) / 1000,
+      y: Math.round(clamp(y, vb[1], vb[1] + vb[3]) * 1000) / 1000,
+    };
+  }
+
+  function attachSvgDrag(el, svg, vb, dragExpr, scope, ctx) {
+    el.style.cursor = 'grab';
+    el.style.touchAction = 'none';
+    el.addEventListener('pointerdown', (ev) => {
+      if (ev.button != null && ev.button !== 0) return;
+      ev.preventDefault();
+      ev.stopPropagation();
+      const rect = svg.getBoundingClientRect();
+      if (rect.width <= 0 || rect.height <= 0) return;
+      const startPt = svgPointFromClient(rect, vb, ev.clientX, ev.clientY);
+      let lastPt = startPt;
+      const emit = (pt, phase) => {
+        const payload = {
+          x: pt.x,
+          y: pt.y,
+          dx: Math.round((pt.x - lastPt.x) * 1000) / 1000,
+          dy: Math.round((pt.y - lastPt.y) * 1000) / 1000,
+          startX: startPt.x,
+          startY: startPt.y,
+          phase,
+        };
+        lastPt = pt;
+        ctx.surface.runHandler(dragExpr, scope, payload);
+        ctx.requestRender();
+      };
+      emit(startPt, 'start');
+      const move = (e) => emit(svgPointFromClient(rect, vb, e.clientX, e.clientY), 'move');
+      const stop = (e) => {
+        root.removeEventListener('pointermove', move);
+        root.removeEventListener('pointerup', stop);
+        root.removeEventListener('pointercancel', stop);
+        emit(svgPointFromClient(rect, vb, e.clientX, e.clientY), 'end');
+      };
+      root.addEventListener('pointermove', move);
+      root.addEventListener('pointerup', stop);
+      root.addEventListener('pointercancel', stop);
+    });
+  }
+
+  function drawSvgChildren(parent, nodes, ctx, scope, palette, gradients, parentStyle, gradPrefix, svgProps, dragCtx) {
     let currentScope = scope;
     let owned = false;
     let idx = 0;
@@ -4568,7 +4747,7 @@
         Expr.declarePattern(currentScope, n.pattern, ctx.surface.evalExpr(n.expr, currentScope));
       } else if (n.t === 'Scoped') {
         if (isScopedVisible(n, ctx)) {
-          drawSvgChildren(parent, n.children, ctx, n.scope, palette, gradients, parentStyle, gradPrefix, svgProps);
+          drawSvgChildren(parent, n.children, ctx, n.scope, palette, gradients, parentStyle, gradPrefix, svgProps, dragCtx);
         }
       } else if (n.t === 'Element') {
         if (!isElementVisible(n, ctx, currentScope)) continue;
@@ -4605,7 +4784,7 @@
         let el = null;
         if (n.name === 'g' || n.name === 'a') {
           el = svgEl('g');
-          drawSvgChildren(el, n.children, ctx, currentScope, palette, gradients, style, gradPrefix, svgProps);
+          drawSvgChildren(el, n.children, ctx, currentScope, palette, gradients, style, gradPrefix, svgProps, dragCtx);
         } else if (n.name === 'rect') {
           const x = parseFloatAttr(attrs.x, 0);
           const y = parseFloatAttr(attrs.y, 0);
@@ -4707,9 +4886,14 @@
             }
             if (ops.length > 0) el.setAttribute('transform', ops.join(' '));
           }
+          const dragExpr = findHandlerExpr(n, 'drag');
+          if (dragExpr != null && dragCtx) {
+            dragCtx.hasDrag = true;
+            attachSvgDrag(el, dragCtx.svg, dragCtx.vb, dragExpr, currentScope, ctx);
+          }
           const clickExpr = findHandlerExpr(n, 'click');
           if (clickExpr != null) {
-            el.style.cursor = 'pointer';
+            if (!dragExpr) el.style.cursor = 'pointer';
             el.addEventListener('click', (ev) => {
               ev.stopPropagation();
               ctx.surface.runHandler(clickExpr, currentScope);

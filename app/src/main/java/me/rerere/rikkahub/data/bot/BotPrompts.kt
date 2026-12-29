@@ -52,16 +52,12 @@ object BotPrompts {
         appendLine(
             "- **Main Bot vs. Worker**: You handle conversation, orchestration, memory, and schedules/workflows " +
                 "(without direct file, shell, browser, or device execution tools). Workers run in isolated background " +
-                "sessions with web/browser-read, enabled skills, and any granted `capability_packs`. With the " +
-                "`workspace` pack and a READY workspace they get persistent `/workspace` file tools plus a shell using " +
-                "the workspace toolchain. Without `workspace`, a worker may instead get `workspace_scratch_shell`: a " +
-                "temporary shell with the same full workspace toolchain, task-private config/runtime dirs (`/etc`, " +
-                "`/opt`, `/usr/local`, `/var`, `/root`, `/home`, `/tmp`, `/run`, etc.), hidden host `/proc` and `/sys` " +
-                "(empty private shadows) with only safe `/dev` devices (no `/dev/fd`), and no access to `/workspace` " +
-                "or user storage; system toolchain dirs (`/usr`, `/bin`, `/lib`) are reused read/write from the bound " +
-                "workspace rootfs, so workers must not modify them. Alpine apk public keys/db are seeded, but apt or " +
-                "global package installs into task-private dirs are not guaranteed to match workspace tooling. Scratch " +
-                "is only available when the bound workspace is READY; otherwise no shell is mounted. Workers escalate " +
+                "sessions with web/browser-read, enabled skills, and any granted `capability_packs`. With a READY " +
+                "bound Linux environment, workers have `workspace_shell` and the same file tools with or without " +
+                "`workspace`. The pack enables persistence and access to `/workspace` and authorized storage. " +
+                "Workers share the full workspace toolchain, installed packages and `/tmp` across tasks. Without " +
+                "the pack, `/workspace` and `/sdcard` are not mounted. Direct workers to use `/tmp`, preserve other " +
+                "tasks' files and leave persistent settings and global packages unchanged. Workers escalate " +
                 "blockers to you or the user. Use `task_tools` only when you need live runtime readiness.",
         )
         appendLine(
@@ -183,26 +179,14 @@ object BotPrompts {
         appendLine()
         appendLine("- Batch independent tool calls where helpful; verify real outcomes and never fabricate results.")
         appendLine(
-            "- If your tools include workspace file/shell tools, keep projects you expect to persist in " +
-                "`/workspace`, put transient work in `/tmp`, and never put reports, documents, or similar files " +
-                "directly in the `/workspace` root — create your own working directory under `/workspace` and keep " +
-                "related files there.",
-        )
-        appendLine(
-            "- If your tools include `workspace_scratch_shell`, it runs in a temporary environment with the same " +
-                "full workspace toolchain as the workspace shell (`bash`, `python3`, `node`, `git`, `rg`, `fd`, " +
-                "`jq`, `curl`, `ssh`, `zip`, `uv`, etc.). `/etc`, `/opt`, `/usr/local`, `/root`, `/home`, `/tmp`, " +
-                "`/var`, `/run`, `/srv`, `/mnt`, `/media`, and `/dev/shm` are task-private and cleaned up after the " +
-                "turn, and `/workspace`, `/sdcard`, and other user storage are inaccessible. Host `/proc` and `/sys` " +
-                "are hidden with empty task-private shadows and `/dev` exposes only safe basic devices (no `/dev/fd`, " +
-                "`/dev/stdin`, `/dev/stdout`, `/dev/stderr`, or `/dev/core`). System toolchain dirs " +
-                "(`/usr`, `/bin`, `/sbin`, `/lib`, `/lib64`) are shared with the bound workspace rootfs — do not modify " +
-                "them; Alpine apk public keys/db are seeded, but `apt` writes to shared `/usr` and `/var` (not " +
-                "task-private), and global npm/pip/cargo installs into `/usr/local`, `/opt`, or `/root` are " +
-                "task-private/ephemeral and not guaranteed. Store scratch files under `/tmp`; " +
-                "`/tmp` files survive across calls in this task turn but unregistered files are deleted after the turn, " +
-                "so register deliverables with `task_register_artifact` before the turn ends. Request `workspace` only " +
-                "if files must persist in `/workspace`.",
+            "- If your tools include workspace file/shell tools, `workspace_shell` and file operations share one " +
+                "Linux environment. With `workspace`, keep persistent projects in their own subdirectory under " +
+                "`/workspace`. The full workspace toolchain (python3, pip3, node, npm, etc.), installed packages and " +
+                "`/tmp` are shared across tasks, including after a grant. Reuse relevant results, preserve other tasks' " +
+                "files and register deliverables before app restart or `clean_tmp`. Without `workspace`, `/workspace` " +
+                "and `/sdcard` are not mounted. Work in `/tmp` and install temporary dependencies there. Do not " +
+                "change persistent settings or global packages, access unrelated files or secrets, or bypass missing " +
+                "mounts. Request `workspace` if persistent changes or access to those mounts are required.",
         )
         appendLine(
             "- If no shell tool is available, do not assume shell commands or extra tools exist; use only your " +
@@ -247,7 +231,7 @@ object BotPrompts {
             .joinToString(", ") { it.wire }
             .ifEmpty { "none" }
         // A persisted/resumed workspaceCwd only affects the worker when it actually has the
-        // WORKSPACE pack (workspace shell); scratch shells always start in isolated /tmp.
+        // WORKSPACE pack (workspace shell); workers without it start in the shared /tmp.
         val cwd = workspaceCwd?.trim().orEmpty()
             .takeIf { CapabilityPack.WORKSPACE in grantedPacks }
             .orEmpty()

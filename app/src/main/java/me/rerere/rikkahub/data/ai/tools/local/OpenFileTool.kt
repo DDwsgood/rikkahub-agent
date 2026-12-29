@@ -113,7 +113,7 @@ fun openFileTool(
 
         // Policy 2a: Cache-staged delivery from bound PRoot workspace FILES area.
         if (rawPath.startsWith("/workspace/")) {
-            val workspaceId = invocationContext.callerWorkspaceId
+            val workspaceId = invocationContext.callerWorkspaceId.takeIf { invocationContext.hasPersistentWorkspace() }
             if (workspaceId.isNullOrBlank()) {
                 return@Tool listOf(UIMessagePart.Text(fmErrEnvelope(
                     "no_workspace",

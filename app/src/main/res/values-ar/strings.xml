@@ -1307,7 +1307,6 @@
   <string name="tool_display_skill_get_content">قراءة محتوى المهارة</string>
   <string name="tool_display_skill_install_from_url">تثبيت مهارة من رابط</string>
   <string name="tool_display_skill_install_from_text">تثبيت مهارة من نص</string>
-  <string name="tool_display_run_js">تشغيل مهارة JS</string>
   <string name="tool_display_eval_javascript">تشغيل JavaScript</string>
   <string name="tool_display_clipboard_tool">الحافظة</string>
   <string name="tool_display_text_to_speech">تحويل النص إلى كلام</string>

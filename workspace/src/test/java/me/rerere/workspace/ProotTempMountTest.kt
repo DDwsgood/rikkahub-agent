@@ -171,12 +171,31 @@ class ProotTempMountTest {
         val wIndex = command.indexOf("-w")
         assertTrue(wIndex >= 0)
         assertEquals("/workspace/b", command[wIndex + 1])
-        assertTrue(command.contains("cd -- \"\$1\" && eval \"\$2\""))
+        assertTrue(command.any { it.endsWith("cd -- \"\$1\" && eval \"\$2\"") && "/root/.local/bin" in it })
         assertEquals("/workspace/b", command[command.size - 2])
 
         org.junit.Assert.assertThrows(IllegalArgumentException::class.java) {
             runner().buildCommand(context.copy(cwd = "../etc"), proot())
         }
+    }
+
+    @Test
+    fun `shared workers keep normal toolchain kernel and tmp binds but omit data volumes`() {
+        val common = listOf("/skills", "/upload", "/tool_outputs", "/shared").map {
+            WorkspaceBindMount(tempFolder.newFolder(), it)
+        }
+        val sdcard = WorkspaceBindMount(tempFolder.newFolder(), "/sdcard")
+        val normal = newContext().copy(bindMounts = common + sdcard)
+        val worker = normal.copy(mountWorkspace = false, sharedWorker = true, bindMounts = common, cwd = "project")
+        val full = runner().buildCommand(normal, proot())
+        val command = runner().buildCommand(worker, proot())
+        assertEquals(normal.linuxDir.absolutePath, command[command.indexOf("-r") + 1])
+        assertEquals("/tmp/project", command[command.indexOf("-w") + 1])
+        assertEquals(bindSpecs(full).filterNot { it.endsWith(":/workspace") || it.endsWith(":/sdcard") }, bindSpecs(command))
+        assertTrue(bindSpecs(command).contains("${normal.tempDir.absolutePath}/guest:/tmp"))
+        assertEquals(full.drop(full.indexOf("-i")).dropLast(2), command.drop(command.indexOf("-i")).dropLast(2))
+        assertTrue(runCatching { worker.copy(bindMounts = listOf(sdcard)) }.isFailure)
+        assertTrue(runCatching { worker.copy(mountWorkspace = true) }.isFailure)
     }
 
     @Test

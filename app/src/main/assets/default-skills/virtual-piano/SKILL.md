@@ -1,35 +1,12 @@
 ---
 name: virtual-piano
-description: Show a playable 88-key virtual piano with synthesized note audio inside a webview.
-compatibility: js
+description: Create a playable 88-key virtual piano with synthesized note audio.
 auto_load: false
 ---
 
-# Virtual Piano
+# Instructions
 
-A playable, horizontally-scrolling virtual piano keyboard that uses web audio.
-
-## Files
-- `scripts/index.html`: The local entry point that loads `scripts/index.js`.
-- `scripts/index.js`: Returns the webview URL `ui.html?v=<timestamp>` pointing to the local UI under `assets/`.
-- `assets/ui.html`: The piano keyboard UI (3D, 88 keys, horizontally scrolling); note audio is synthesized with WebAudio.
-
-## Prompts / Triggers
-- "Open virtual piano"
-- "Play the piano"
-- "I want to play piano"
-- "Show me a piano keyboard"
-
-## Instructions
-
-Call the `run_js` tool with:
-- skill_name: `virtual-piano`
-- script: `scripts/index.html`
-- data: A JSON string (any payload, the skill ignores it).
-
-The skill returns a `webview` result with a relative URL (`ui.html?v=...`). The chat surface decides how to render embedded webview returns; if it cannot inline the iframe it falls back to a clickable link.
-
-Homepage: <https://github.com/google-ai-edge/gallery/tree/main/skills/featured/virtual-piano>
+Load [the standalone piano](assets/ui.html) using `use_skill` with `path: "assets/ui.html"`. Write its full HTML unchanged to `/tmp/piano.html` using `workspace_write_file`, then register a file artifact with `task_register_artifact`. Tell the user to open the page and tap the keys. No network or external scripts are needed.
 
 ## Attribution
 

@@ -108,6 +108,15 @@ class WorkspaceToolsTest {
     }
 
     @Test
+    fun `workers without data mounts resolve cwd under shared tmp`() {
+        assertEquals("", normalizeWorkspaceCwd("/tmp", temporary = true))
+        assertEquals("project", normalizeWorkspaceCwd("/tmp/project", temporary = true))
+        assertEquals("project", normalizeWorkspaceCwd("project", temporary = true))
+        assertThrows(IllegalArgumentException::class.java) { normalizeWorkspaceCwd("/workspace", temporary = true) }
+        assertThrows(IllegalArgumentException::class.java) { normalizeWorkspaceCwd("../sdcard", temporary = true) }
+    }
+
+    @Test
     fun `resolveWorkspaceToolTargetPaths handles export single and batch and conflicts`() {
         val single = buildJsonObject { put("path", "/workspace/a.txt") }
         assertEquals(

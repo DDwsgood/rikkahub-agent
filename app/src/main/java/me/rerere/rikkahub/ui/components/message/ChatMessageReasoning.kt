@@ -48,6 +48,8 @@ import me.rerere.rikkahub.data.model.Assistant
 import me.rerere.rikkahub.data.model.AssistantAffectScope
 import me.rerere.rikkahub.data.model.replaceRegexes
 import me.rerere.rikkahub.ui.components.richtext.MarkdownBlock
+import me.rerere.rikkahub.ui.components.richtext.LocalStreamingReveal
+import me.rerere.rikkahub.ui.components.richtext.rememberStreamingReveal
 import me.rerere.rikkahub.ui.components.ui.ChainOfThoughtScope
 import me.rerere.rikkahub.ui.context.LocalSettings
 import me.rerere.rikkahub.ui.modifier.shimmer
@@ -186,9 +188,17 @@ private fun ReasoningContent(
         // ConcurrentModificationException（详见 ChatMessage.kt 文本块同样处理）。
         if (isPreview && loading) {
             // Only a few lines fit in the 100dp preview. Expanding still renders all Markdown.
-            Text(displayText.takeLast(600), style = reasoningTextStyle)
+            val reveal = rememberStreamingReveal(enabled = true)
+            Text(
+                displayText.takeLast(600),
+                style = reasoningTextStyle,
+                modifier = reveal?.modifier ?: Modifier,
+                onTextLayout = reveal?.onLayout,
+            )
         } else if (loading) {
-            reasoningContent()
+            androidx.compose.runtime.CompositionLocalProvider(LocalStreamingReveal provides true) {
+                reasoningContent()
+            }
         } else {
             SelectionContainer {
                 reasoningContent()

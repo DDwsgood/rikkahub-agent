@@ -120,7 +120,6 @@ object ToolUIRegistry {
         WriteFileToolUI,
         ShellToolUI,
         CodeModeToolUI,
-        RunJsToolUI,
         CreateCalendarEventToolUI,
         CreateContactToolUI,
         SendSmsIntentToolUI,

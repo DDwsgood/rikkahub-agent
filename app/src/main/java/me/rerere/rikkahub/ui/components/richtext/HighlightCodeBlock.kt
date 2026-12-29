@@ -311,6 +311,7 @@ private fun CodeBlockWithLineNumbersWrapped(
                         softWrap = false,
                         modifier = Modifier.padding(end = 8.dp)
                     )
+                    val reveal = rememberStreamingReveal(RevealUnit.Line)
                     CodeHighlightText(
                         code = line,
                         language = language,
@@ -320,7 +321,8 @@ private fun CodeBlockWithLineNumbersWrapped(
                         overflow = TextOverflow.Visible,
                         softWrap = true,
                         fontFamily = JetbrainsMono,
-                        modifier = Modifier.weight(1f)
+                        modifier = Modifier.weight(1f).then(reveal?.modifier ?: Modifier),
+                        onTextLayout = reveal?.onLayout,
                     )
                 }
             }
@@ -371,10 +373,12 @@ private fun CodeBlockDefault(
 
         // 代码列
         SelectionContainer {
+            val reveal = rememberStreamingReveal(RevealUnit.Line)
             CodeHighlightText(
                 code = displayCode,
                 language = language,
-                modifier = Modifier.animateContentSize(),
+                modifier = Modifier.animateContentSize().then(reveal?.modifier ?: Modifier),
+                onTextLayout = reveal?.onLayout,
                 fontSize = textStyle.fontSize,
                 lineHeight = textStyle.lineHeight,
                 colors = colorPalette,

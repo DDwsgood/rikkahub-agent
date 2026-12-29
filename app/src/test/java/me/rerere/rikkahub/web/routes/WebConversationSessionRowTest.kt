@@ -87,6 +87,6 @@ class WebConversationSessionRowTest {
         assertTrue(resolveEffectivePacksForSession(policy, settings.enabledCapabilityPacks).isEmpty())
         val mainOptions = CapabilityPackCatalog.mainToolOptions(row.grantedPacks)
         assertTrue(LocalToolOption.Notification in mainOptions)
-        assertTrue(LocalToolOption.JsSkills in mainOptions)
+        assertTrue(LocalToolOption.LegacyJsSkills !in mainOptions)
     }
 }

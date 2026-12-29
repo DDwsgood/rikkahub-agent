@@ -68,7 +68,7 @@ class RerunToolPolicyTest {
         assertFalse(CapabilityPackCatalog.isToolAllowedForPacks("sdcard_read_file", packs))
         assertFalse(CapabilityPackCatalog.isToolAllowedForPacks("mcp__abc_github__list", packs))
         assertTrue(CapabilityPackCatalog.isToolAllowedForPacks("search_web", packs))
-        assertTrue(CapabilityPackCatalog.isToolAllowedForPacks("run_js", packs))
+        assertFalse(CapabilityPackCatalog.isToolAllowedForPacks("run_js", packs))
     }
 
     @Test
@@ -210,21 +210,12 @@ class RerunToolPolicyTest {
     }
 
     @Test
-    fun `run_js is baseline for workers and JS skill helper only matches enabled compatibility js skills`() {
-        assertTrue("run_js" in CapabilityPackCatalog.BASELINE_WEB_READ_TOOLS)
-        assertTrue(CapabilityPackCatalog.isToolAllowedForPacks("run_js", emptySet()))
-        assertTrue(LocalToolOption.JsSkills in CapabilityPackCatalog.localToolOptionsFor(emptySet()))
-        val skillDir = java.io.File("/tmp/skill-test")
-        val jsSkill = me.rerere.rikkahub.data.files.SkillMetadata(
-            name = "calculate-hash",
-            description = "hash",
-            compatibility = "js",
-            skillDir = skillDir,
-        )
-        val anySkill = jsSkill.copy(name = "plain", compatibility = "any")
-        assertTrue(CapabilityPackCatalog.hasEnabledJsSkill(setOf("calculate-hash"), listOf(jsSkill, anySkill)))
-        assertFalse(CapabilityPackCatalog.hasEnabledJsSkill(emptySet(), listOf(jsSkill, anySkill)))
-        assertFalse(CapabilityPackCatalog.hasEnabledJsSkill(setOf("plain"), listOf(jsSkill, anySkill)))
+    fun `retired JS tool is unavailable with or without packs`() {
+        assertFalse("run_js" in CapabilityPackCatalog.BASELINE_WEB_READ_TOOLS)
+        for (packs in listOf(emptySet(), CapabilityPack.entries.toSet())) {
+            assertFalse(CapabilityPackCatalog.isToolAllowedForPacks("run_js", packs))
+            assertFalse(LocalToolOption.LegacyJsSkills in CapabilityPackCatalog.localToolOptionsFor(packs))
+        }
 
         val mainPrompt = me.rerere.rikkahub.data.bot.BotPrompts.buildMainBotStablePrompt()
         assertTrue(mainPrompt.contains("Main Bot vs. Worker"))
@@ -238,7 +229,7 @@ class RerunToolPolicyTest {
     }
 
     @Test
-    fun `dynamic pack delta and scratch fallback fail closed across grant revoke and global off`() {
+    fun `dynamic workspace grants switch between private and persistent execution`() {
         val granted = resolveDynamicTaskPackDelta(emptySet(), setOf(CapabilityPack.WORKSPACE))
         assertEquals(setOf(CapabilityPack.WORKSPACE), granted.addedPacks)
         assertTrue(granted.removedPacks.isEmpty())
@@ -247,62 +238,8 @@ class RerunToolPolicyTest {
         assertTrue(revoked.addedPacks.isEmpty())
         assertEquals(setOf(CapabilityPack.WORKSPACE), revoked.removedPacks)
 
-        val globalWorkspace = setOf(CapabilityPack.WORKSPACE)
-        assertTrue(
-            shouldProvideScratchFallbackAfterPackChange(
-                delta = revoked,
-                isActiveTask = true,
-                globalEnabledPacks = globalWorkspace,
-                currentPacks = emptySet(),
-                boundWorkspaceReady = true,
-            ),
-        )
-        assertFalse(
-            shouldProvideScratchFallbackAfterPackChange(
-                delta = revoked,
-                isActiveTask = false,
-                globalEnabledPacks = globalWorkspace,
-                currentPacks = emptySet(),
-                boundWorkspaceReady = true,
-            ),
-        )
-        assertFalse(
-            shouldProvideScratchFallbackAfterPackChange(
-                delta = revoked,
-                isActiveTask = true,
-                globalEnabledPacks = emptySet(),
-                currentPacks = emptySet(),
-                boundWorkspaceReady = true,
-            ),
-        )
-        assertFalse(
-            shouldProvideScratchFallbackAfterPackChange(
-                delta = revoked,
-                isActiveTask = true,
-                globalEnabledPacks = globalWorkspace,
-                currentPacks = emptySet(),
-                boundWorkspaceReady = false,
-            ),
-        )
-        assertFalse(
-            "granting WORKSPACE must not fall back to scratch",
-            shouldProvideScratchFallbackAfterPackChange(
-                delta = granted,
-                isActiveTask = true,
-                globalEnabledPacks = globalWorkspace,
-                currentPacks = setOf(CapabilityPack.WORKSPACE),
-                boundWorkspaceReady = true,
-            ),
-        )
-        assertFalse(
-            "scratch must stay unavailable while WORKSPACE is still effective",
-            shouldProvideScratchFallbackAfterPackChange(
-                delta = revoked,
-                isActiveTask = true,
-                globalEnabledPacks = globalWorkspace,
-                currentPacks = setOf(CapabilityPack.WORKSPACE),
-                boundWorkspaceReady = true,
-            ),
-        )
+        assertFalse(CapabilityPackCatalog.scratchShellAvailable(true, granted.addedPacks, true))
+        assertTrue(CapabilityPackCatalog.scratchShellAvailable(true, emptySet(), true))
+        assertFalse(CapabilityPackCatalog.scratchShellAvailable(false, emptySet(), true))
     }
 }

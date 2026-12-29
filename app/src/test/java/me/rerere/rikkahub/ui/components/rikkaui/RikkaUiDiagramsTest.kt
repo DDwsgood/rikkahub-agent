@@ -52,7 +52,8 @@ class RikkaUiDiagramsTest {
     @Test
     fun `plot uses numeric distances, breaks at poles and cannot write state`() {
         val points = buildPlot(mapOf("data" to listOf(listOf(10, 3), listOf(0, 0), listOf(1, null))))!!
-        assertEquals(.1f, points.x.fraction(1.0), .0001f)
+        val relOne = (points.x.fraction(1.0) - points.x.fraction(0.0)) / (points.x.fraction(10.0) - points.x.fraction(0.0))
+        assertEquals(.1f, relOne, .0001f)
         assertNull(points.lines.single().points[1].y)
         val surface = RikkaUiSurface()
         surface.update(RikkaUiParser.parse("<state n={2}/>"))

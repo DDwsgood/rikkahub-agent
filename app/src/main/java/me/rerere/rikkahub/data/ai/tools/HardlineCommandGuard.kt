@@ -293,14 +293,9 @@ object HardlineCommandGuard {
                 val matched = JS_HARDLINE_PATTERNS.firstOrNull { (rx, _) -> rx.containsMatchIn(code) }
                 matched?.second
             }
-            // workspace_shell / workspace_run_background: the command is evaluated by the
-            // proot workspace shell. The proot rootfs itself is disposable, but it
-            // bind-mounts real directories (/workspace, /skills, /tool_outputs,
-            // /upload), so `rm -rf /` would walk into the bind mounts and destroy real
-            // data — the same floor applies. Deliberately thin: inside-workspace file
-            // ops are the agent's own sandbox and stay unfiltered here; a path-aware
-            // layer (e.g. sdcard/boundary rules) belongs in a separate guard.
-            toolName == "workspace_shell" || toolName == SCRATCH_SHELL || toolName == "workspace_run_background" -> {
+            // Both worker modes share a real rootfs and app mounts. Apply the same floor;
+            // the launch policy determines which data volumes are present.
+            toolName == "workspace_shell" || toolName == "workspace_run_background" -> {
                 val cmd = input["command"]?.jsonPrimitive?.contentOrNull
                 checkShellCommand(cmd) ?: WorkspacePathGuard.checkShellCommand(cmd)
             }

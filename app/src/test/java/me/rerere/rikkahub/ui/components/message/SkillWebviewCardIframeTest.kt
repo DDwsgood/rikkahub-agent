@@ -1,7 +1,7 @@
 package me.rerere.rikkahub.ui.components.message
 
 import java.net.URLDecoder
-import me.rerere.rikkahub.skills.js.JsSkillRunner
+import me.rerere.rikkahub.skills.js.skillOriginHost
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
@@ -53,7 +53,7 @@ class SkillWebviewCardIframeTest {
 
     @Test
     fun `shouldWrapInIframe is false for per-skill virtual asset urls`() {
-        val host = JsSkillRunner.skillOriginHost("virtual-piano")
+        val host = skillOriginHost("virtual-piano")
         assertFalse(shouldWrapInIframe("https://$host/skill/assets/ui.html?v=1", iframe = true))
     }
 

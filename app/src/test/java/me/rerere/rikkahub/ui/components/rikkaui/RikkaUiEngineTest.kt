@@ -1042,7 +1042,7 @@ class RikkaUiEngineTest {
             "reset(", "copy(", "toast(", "open(", "reply(", "intent(", "exportCard(",
             "<query ", "persist=", "<timer ", "<define ", "show={",
             "<Collapsible ", "<Tabs ", "<TextInput ", "<Steps>", "<Flashcard ", "<Quiz ", "<QRCode ", "<Gauge ",
-            "radar", "stacked-bar", "goal={", "Never nest `<card>` inside `<card>`", "percent(ratio, d)",
+            "radar", "stacked-bar", "goal={", "Avoid nesting `<card>` inside `<card>`", "percent(ratio, d)",
         ).forEach { token ->
             assertTrue("IntelligentUi prompt missing expected capability token: $token", prompt.contains(token))
         }

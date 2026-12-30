@@ -427,8 +427,8 @@ class BotRefactorVerificationTest {
     fun `prompts enforce immediate task dispatch, task_wait, and strict memory-task separation`() {
         val mainPrompt = BotPrompts.buildMainBotStablePrompt()
         assertTrue(mainPrompt.startsWith("You are Rikkahub Bot"))
-        assertTrue(mainPrompt.contains("Direct reply ONLY"))
-        assertTrue(mainPrompt.contains("Never do pre-task reconnaissance"))
+        assertTrue(mainPrompt.contains("Prefer answering directly"))
+        assertTrue(mainPrompt.contains("Avoid pre-task reconnaissance"))
         assertTrue(mainPrompt.contains("task_dispatch"))
         assertTrue(mainPrompt.contains("<core_memory>"))
         assertTrue(mainPrompt.contains("<recent_tasks>"))

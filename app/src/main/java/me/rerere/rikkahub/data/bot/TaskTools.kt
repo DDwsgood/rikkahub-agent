@@ -39,6 +39,11 @@ internal const val MAX_EXPOSED_ARTIFACT_BYTES = 64 * 1024
 internal const val MAX_EXPOSED_ARTIFACT_CHARS = 24_000
 internal const val MAX_TOTAL_EXPOSED_ARTIFACT_CHARS = 48_000
 
+internal const val TASK_RESULT_PRESENTATION_HINT =
+    "Next: answer the user. Lead with the conclusion and keep the important data and citations. " +
+        "Prefer reorganizing the report over pasting it. If `rikka-ui` is available, consider which form in its " +
+        "\"Choose the form\" table suits the content."
+
 internal fun isExposedReadableArtifact(artifact: TaskArtifact): Boolean =
     artifact.exposeToParent &&
         !artifact.content.isNullOrBlank() &&
@@ -209,7 +214,8 @@ fun taskDispatchTool(
     val description = buildString {
         append(
             "Dispatch an isolated Task Session worker in the background. ALWAYS returns immediately with `task_id` " +
-                "(non-blocking), allowing you to dispatch multiple tasks in parallel or in batches. " +
+                "(non-blocking). One call can usually cover the whole request. Consider more when the parts are " +
+                "independent and substantial. " +
                 "The system AUTOMATICALLY forwards the user's recent conversation messages verbatim to the worker " +
                 "in `<user_request_verbatim>` — NEVER rewrite, expand, or invent extra constraints, paths, or " +
                 "acceptance criteria. Leave `scope_note` empty for normal single-task dispatches; provide a short " +
@@ -468,6 +474,11 @@ fun taskWaitTool(
                     }
                 }
             })
+            if (waitResult.tasks.all { it.status.isTerminal } &&
+                waitResult.tasks.any { it.status == TaskSessionStatus.SUCCEEDED }
+            ) {
+                put("next_step", TASK_RESULT_PRESENTATION_HINT)
+            }
         })
     },
 )
@@ -1064,18 +1075,13 @@ fun taskRegisterArtifactTool(
     globalPacksProvider: (() -> Set<CapabilityPack>)? = null,
 ): Tool = Tool(
     name = "task_register_artifact",
-    description = "Register a deliverable or factual-evidence artifact (file, image, video, url, or text) so the user " +
-        "can access deliverables via <artifact id=\"...\" /> and the Main Bot can directly verify readable factual " +
-        "evidence in your task report. Proactively register key evidence (source excerpts/URLs, structured tables, " +
-        "parsed text extracts, command/test verification logs) with `expose_to_parent = true` on non-trivial tasks. " +
-        "Classify report-style Markdown documents (research reports, analyses, summaries, proposals, briefings, notes, " +
-        "evidence logs) as `type = \"text\"` (with `mime_type = \"text/markdown\"`, passing inline `content` or " +
-        "a `/tmp/*.md` path) — NEVER as `type = \"file\"`. Reserve `type = \"file\"` for source code, HTML pages, " +
-        "data exports (CSV/JSON/XLSX), binary deliverables (PDF/DOCX/archives), or persistent workspace files. " +
-        "The bound Linux environment shares `/tmp` across tasks and workspace grants. Register deliverables " +
-        "before app restart or `clean_tmp` removes temporary files. " +
-        "NEVER set `expose_to_parent = true` on binary files (convert binary data such as Excel/PDF to readable text " +
-        "in `/tmp` using tools like openpyxl/python3 first).",
+    description = "Register a deliverable that is useful on its own: something the user would open, save, or reuse, or " +
+        "structured data the Main Bot can present. Most tasks need 0 or 1. The final reply already reaches the " +
+        "Main Bot, so prefer artifacts that add something beyond it. Source files, web pages, search results, and " +
+        "logs are usually better cited in the reply. Prefer `type=\"text\"` with `mime_type=\"text/markdown\"` for " +
+        "documents to read (inline `content` or a `/tmp/*.md` path), and `type=\"file\"` for code, HTML, data " +
+        "exports, and binary files. Files in `/tmp` can be removed by an app restart or `clean_tmp`, so register " +
+        "deliverables before then.",
     parameters = {
         InputSchema.Obj(
             properties = buildJsonObject {
@@ -1119,11 +1125,11 @@ fun taskRegisterArtifactTool(
                     put("type", "boolean")
                     put(
                         "description",
-                        "When true, the artifact's readable text content is embedded directly into the task report " +
-                            "seen by the Main Bot (binary files are never exposed). Default false. Recommended `true` " +
-                            "for readable factual evidence, research notes, extracted tables, and verification outputs " +
-                            "that help the Main Bot verify claims directly; for binary files (e.g. .xlsx, .pdf), " +
-                            "convert needed data to readable text in `/tmp` first.",
+                        "Whether the Main Bot should see this artifact's text. Choose true when it needs the " +
+                            "content to answer well: a document with important content that is not in your reply, " +
+                            "JSON/CSV for a chart or table, or key evidence too long to quote. Choose false when your " +
+                            "reply already covers the content, or when the file is mainly for the user to open. Binary " +
+                            "files cannot be exposed; extract the useful text first if the Main Bot needs it.",
                     )
                 })
                 put("id", buildJsonObject {

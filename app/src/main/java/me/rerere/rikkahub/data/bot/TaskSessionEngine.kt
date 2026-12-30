@@ -2825,6 +2825,11 @@ class TaskSessionEngine internal constructor(
                     appendLine("- [${mem.category.wire}]$pinTag ${mem.content.trim()}")
                 }
             }
+
+            if (finalStatus == TaskSessionStatus.SUCCEEDED) {
+                appendLine()
+                appendLine(TASK_RESULT_PRESENTATION_HINT)
+            }
         }.trimEnd()
     }
 }

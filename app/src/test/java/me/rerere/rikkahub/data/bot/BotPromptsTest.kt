@@ -19,7 +19,7 @@ class BotPromptsTest {
         assertTrue(base1.startsWith("You are Rikkahub Bot"))
         assertTrue(base1.contains("task_dispatch"))
         assertTrue(base1.contains("Main Bot vs. Worker"))
-        assertTrue(base1.contains("Never do pre-task reconnaissance"))
+        assertTrue(base1.contains("Avoid pre-task reconnaissance"))
         assertTrue(base1.contains("memory_search"))
         assertTrue(base1.contains("memory_tool"))
         assertTrue(base1.contains("<core_memory>"))

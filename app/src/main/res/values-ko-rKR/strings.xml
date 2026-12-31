@@ -2702,7 +2702,6 @@ mDNS 주소: .local 호스트네임을 사용하며, IP를 몰라도 같은 네�
   <string name="task_detail_boundary_readonly">권한 범위: 공개 웹 읽기 전용</string>
   <string name="task_detail_steps_label">단계 %1$d/%2$d</string>
   <string name="task_detail_duration_label">소요 시간 %1$s</string>
-  <string name="task_detail_final_summary_title">작업 완료 보고서</string>
   <string name="inspector_header_main">대화 컨텍스트 및 장기 노트</string>
   <string name="inspector_header_scratchpad">현재 임시 대화 컨텍스트</string>
   <string name="inspector_subtitle_main">메시지 %1$d개 · 실행 중 작업 %2$d개</string>

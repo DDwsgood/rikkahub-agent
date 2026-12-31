@@ -80,6 +80,8 @@ import me.rerere.ai.ui.UIMessage
 import me.rerere.ai.ui.UIMessageAnnotation
 import me.rerere.ai.ui.UIMessagePart
 import me.rerere.ai.ui.isEmptyUIMessage
+import me.rerere.rikkahub.data.ai.isBackgroundEvent
+import me.rerere.rikkahub.data.ai.isLegacyBackgroundEvent
 import me.rerere.hugeicons.HugeIcons
 import me.rerere.hugeicons.stroke.Alert01
 import me.rerere.hugeicons.stroke.ArrowDown01
@@ -251,8 +253,8 @@ fun ChatMessage(
     val navController = LocalNavController.current
     val context = LocalContext.current
     val colorScheme = MaterialTheme.colorScheme
-    val isTaskEventMessage = remember(message.role, message.parts) {
-        isBackgroundTaskEventMessage(message)
+    val isTaskEventMessage = remember(message.role, message.parts, message.turnOrigin) {
+        message.isBackgroundEvent()
     }
     Column(
         modifier = modifier.fillMaxWidth(),
@@ -297,6 +299,7 @@ fun ChatMessage(
                     processedDurationMs = computeProcessedDurationMillis(message),
                     assistant = assistant,
                     role = message.role,
+                    isTaskEventMessage = isTaskEventMessage,
                     parts = message.parts,
                     annotations = message.annotations,
                     loading = loading,
@@ -400,6 +403,7 @@ private fun MessagePartsBlock(
     processedDurationMs: Long?,
     assistant: Assistant?,
     role: MessageRole,
+    isTaskEventMessage: Boolean,
     model: Model?,
     parts: List<UIMessagePart>,
     annotations: List<UIMessageAnnotation>,
@@ -509,6 +513,7 @@ private fun MessagePartsBlock(
                     blocks = processBlocks,
                     assistant = assistant,
                     role = role,
+                    isTaskEventMessage = isTaskEventMessage,
                     model = model,
                     loading = true,
                     forceExpandThinking = !collapseChainOfThoughtSteps,
@@ -570,6 +575,7 @@ private fun MessagePartsBlock(
                                 blocks = processBlocks,
                                 assistant = assistant,
                                 role = role,
+                                isTaskEventMessage = isTaskEventMessage,
                                 model = model,
                                 loading = false,
                                 forceExpandThinking = true,
@@ -594,6 +600,7 @@ private fun MessagePartsBlock(
                     blocks = finalBlocks,
                     assistant = assistant,
                     role = role,
+                    isTaskEventMessage = isTaskEventMessage,
                     model = model,
                     loading = loading,
                     forceExpandThinking = !collapseChainOfThoughtSteps,
@@ -619,6 +626,7 @@ private fun MessagePartsBlock(
             blocks = groupedParts,
             assistant = assistant,
             role = role,
+            isTaskEventMessage = isTaskEventMessage,
             model = model,
             loading = loading,
             forceExpandThinking = !collapseChainOfThoughtSteps,
@@ -696,6 +704,7 @@ private fun RenderMessagePartBlocks(
     blocks: List<MessagePartBlock>,
     assistant: Assistant?,
     role: MessageRole,
+    isTaskEventMessage: Boolean,
     model: Model?,
     loading: Boolean,
     forceExpandThinking: Boolean,
@@ -773,7 +782,7 @@ private fun RenderMessagePartBlocks(
                         val textContent = @Composable {
                             if (role == MessageRole.USER) {
                                 val trimmedText = part.text.trimStart()
-                                if (isBackgroundTaskEventText(trimmedText)) {
+                                if (isTaskEventMessage) {
                                     CollapsibleTaskEventCard(rawText = trimmedText)
                                 } else {
                                     Surface(
@@ -1014,23 +1023,7 @@ private fun RenderMessagePartBlocks(
     }
 }
 
-internal fun isBackgroundTaskEventText(text: String): Boolean {
-    val trimmed = text.trimStart()
-    return trimmed.startsWith("[Task Completed]") ||
-        trimmed.startsWith("[系统事件 ·") ||
-        trimmed.startsWith("[系统事件]") ||
-        trimmed.startsWith("[定时任务简报]") ||
-        trimmed.startsWith("[定时任务失败]")
-}
-
-private fun isBackgroundTaskEventMessage(message: UIMessage): Boolean {
-    if (message.role != MessageRole.USER) return false
-    val firstText = message.parts.filterIsInstance<UIMessagePart.Text>()
-        .firstOrNull { it.text.isNotBlank() }
-        ?.text
-        ?: return false
-    return isBackgroundTaskEventText(firstText)
-}
+internal fun isBackgroundTaskEventText(text: String): Boolean = isLegacyBackgroundEvent(text.trimStart())
 
 internal fun extractTaskEventId(rawText: String): Uuid? {
     val lines = rawText.lines()

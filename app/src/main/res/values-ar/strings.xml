@@ -2374,7 +2374,6 @@
   <string name="task_detail_boundary_readonly">النطاق: تصفح الويب العام للقراءة فقط</string>
   <string name="task_detail_steps_label">الخطوات %1$d/%2$d</string>
   <string name="task_detail_duration_label">المدة %1$s</string>
-  <string name="task_detail_final_summary_title">تقرير ملخص المهمة</string>
   <string name="inspector_header_main">سياق المحادثة والملاحظات طويلة المدى</string>
   <string name="inspector_header_scratchpad">سياق المحادثة المؤقتة</string>
   <string name="inspector_subtitle_main">%1$d رسالة · %2$d مهام نشطة</string>

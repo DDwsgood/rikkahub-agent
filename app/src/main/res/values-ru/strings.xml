@@ -2702,7 +2702,6 @@
   <string name="task_detail_boundary_readonly">Границы: только чтение публичного веба</string>
   <string name="task_detail_steps_label">Шаги %1$d/%2$d</string>
   <string name="task_detail_duration_label">Время %1$s</string>
-  <string name="task_detail_final_summary_title">Итоговый отчёт задачи</string>
   <string name="inspector_header_main">Контекст и долгосрочные заметки</string>
   <string name="inspector_header_scratchpad">Контекст временного чата</string>
   <string name="inspector_subtitle_main">Сообщений: %1$d · Активных задач: %2$d</string>

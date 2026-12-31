@@ -20,6 +20,7 @@ import me.rerere.rikkahub.data.db.dao.ScheduledJobDao
 import me.rerere.rikkahub.data.db.dao.ScheduledJobRunDao
 import me.rerere.rikkahub.data.db.dao.SshHostDao
 import me.rerere.rikkahub.data.db.dao.TaskArtifactDao
+import me.rerere.rikkahub.data.db.dao.UsageRecordDao
 import me.rerere.rikkahub.data.db.dao.TaskSessionDao
 import me.rerere.rikkahub.data.db.dao.TaskWebDao
 import me.rerere.rikkahub.data.db.dao.TelegramChatDao
@@ -36,6 +37,7 @@ import me.rerere.rikkahub.data.db.entity.ScheduledJobEntity
 import me.rerere.rikkahub.data.db.entity.ScheduledJobRunEntity
 import me.rerere.rikkahub.data.db.entity.SshHostEntity
 import me.rerere.rikkahub.data.db.entity.TaskArtifactEntity
+import me.rerere.rikkahub.data.db.entity.UsageRecordEntity
 import me.rerere.rikkahub.data.db.entity.TaskSessionEntity
 import me.rerere.rikkahub.data.db.entity.TelegramChatEntity
 import me.rerere.rikkahub.data.db.entity.WorkspaceEntity
@@ -70,8 +72,9 @@ import me.rerere.rikkahub.workflow.db.WorkflowRunEntity
         FolderEntity::class,
         TaskSessionEntity::class,
         TaskArtifactEntity::class,
+        UsageRecordEntity::class,
     ],
-    version = 36,
+    version = 37,
     autoMigrations = [
         AutoMigration(from = 1, to = 2),
         AutoMigration(from = 2, to = 3),
@@ -153,6 +156,7 @@ abstract class AppDatabase : RoomDatabase() {
     abstract fun taskSessionDao(): TaskSessionDao
 
     abstract fun taskArtifactDao(): TaskArtifactDao
+    abstract fun usageRecordDao(): UsageRecordDao
 
     abstract fun taskWebDao(): TaskWebDao
 }

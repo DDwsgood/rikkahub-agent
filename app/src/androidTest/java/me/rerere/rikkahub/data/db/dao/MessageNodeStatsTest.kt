@@ -4,12 +4,14 @@ import androidx.room.Room
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.test.platform.app.InstrumentationRegistry
 import io.requery.android.database.sqlite.RequerySQLiteOpenHelperFactory
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.runBlocking
 import me.rerere.rikkahub.data.bot.SessionKind
 import me.rerere.rikkahub.data.db.AppDatabase
 import me.rerere.rikkahub.data.db.entity.ConversationEntity
 import me.rerere.rikkahub.data.db.entity.MessageNodeEntity
 import me.rerere.rikkahub.data.db.entity.TaskSessionEntity
+import me.rerere.rikkahub.data.db.entity.UsageRecordEntity
 import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNotNull
@@ -37,6 +39,35 @@ class MessageNodeStatsTest {
     @After
     fun tearDown() {
         database.close()
+    }
+
+    @Test
+    fun realUsageIsIndependentOfSavedMessagesAndClearIsScoped() = runBlocking {
+        insertMessages("""[{"role":"user","createdAt":"2026-08-12T09:00:00"}]""")
+        val usage = database.usageRecordDao()
+        val row = UsageRecordEntity(createdAt = 1000, source = "WORKER", channel = "APP",
+            modelId = "1", modelName = "alias", taskId = "task", runId = "1",
+            promptTokens = 700, completionTokens = 30, cachedTokens = 50)
+        usage.insert(row)
+        usage.insert(row.copy(promptTokens = null, completionTokens = null, cachedTokens = null))
+        val bucket = usage.observeUsage(0).first().single()
+        assertEquals(2L, bucket.requests)
+        assertEquals(1L, bucket.reported)
+        assertEquals(700L, bucket.input)
+        assertEquals(730L, usage.observeTaskTokens("task").first())
+        assertEquals(bucket, usage.observeUsage(0).first().single())
+        usage.clear()
+        assertTrue(usage.observeUsage(0).first().isEmpty())
+        assertEquals(1, dao.getTokenStats().totalMessages)
+    }
+
+    @Test
+    fun heatmapSkipsBackgroundEventsButCountsExplicitUserPastes() = runBlocking {
+        listOf("TASK", "CRON", "APP", null).forEach { origin ->
+            val field = origin?.let { "\"turnOrigin\":\"$it\"," }.orEmpty()
+            insertMessages("""[{$field"role":"user","createdAt":"2026-08-12T09:00:00","parts":[{"text":"[Task Completed]\ntask_id: x"}]}]""")
+        }
+        assertEquals(1, dao.getMessageCountPerDay("2026-08-12").single().count)
     }
 
     @Test

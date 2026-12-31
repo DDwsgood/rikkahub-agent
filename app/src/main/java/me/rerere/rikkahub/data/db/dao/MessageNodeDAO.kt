@@ -145,6 +145,12 @@ suspend fun MessageNodeDAO.getMessageCountPerDay(startDate: String): List<Messag
                 "COUNT(*) AS count " +
                 STATS_FROM + " " +
                 "AND json_extract(j.value, '$.role') = 'user' " +
+                "AND CASE WHEN json_extract(j.value, '$.turnOrigin') IS NOT NULL THEN " +
+                "json_extract(j.value, '$.turnOrigin') NOT IN ('TASK','CRON') ELSE NOT (" +
+                "ltrim(COALESCE(json_extract(j.value, '$.parts[0].text'), '')) LIKE '[Task Completed]' || char(10) || 'task_id:%' OR " +
+                "ltrim(COALESCE(json_extract(j.value, '$.parts[0].text'), '')) LIKE '[系统事件 ·%]' || char(10) || '任务：%' OR " +
+                "ltrim(COALESCE(json_extract(j.value, '$.parts[0].text'), '')) LIKE '[系统事件]%' OR " +
+                "ltrim(COALESCE(json_extract(j.value, '$.parts[0].text'), '')) LIKE '[定时任务%]%') END " +
                 "AND json_extract(j.value, '$.createdAt') >= ? " +
                 "GROUP BY day",
             arrayOf(startDate)

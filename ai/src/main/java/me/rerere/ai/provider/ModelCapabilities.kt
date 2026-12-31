@@ -83,6 +83,67 @@ internal fun ProviderSetting.endpoint(): String? = when (this) {
 /** Scope cached provider declarations to the endpoint and model that advertised them. */
 private fun ProviderSetting.scopeFor(id: String) = "${endpoint() ?: this.id}:$id"
 
+@Serializable
+data class ManualModelCapabilities(
+    val scope: String,
+    val context: Int? = null,
+    val reasoning: Boolean? = null,
+    val efforts: List<ReasoningLevel> = emptyList(),
+    // Settings may persist an already resolved Model. Keep the original fallback separately
+    // so switching back to automatic can never promote a manual value to a provider default.
+    val automatic: ModelCapabilities = ModelCapabilities(),
+)
+
+private fun ProviderSetting.manualScope(id: String): String {
+    val protocol = when (this) {
+        is ProviderSetting.OpenAI -> if (useResponseApi) "responses" else "chat"
+        // Both OAuth providers pass an equivalent OpenAI setting to the Responses encoder.
+        is ProviderSetting.Codex, is ProviderSetting.Grok -> "responses"
+        is ProviderSetting.Claude -> "claude"
+        is ProviderSetting.Google -> "google"
+        else -> "native"
+    }
+    return "${this.id}:$protocol:${scopeFor(id)}"
+}
+
+fun Model.manualMatches(provider: ProviderSetting): Boolean =
+    manualCapabilities?.scope == provider.manualScope(modelId)
+
+fun Model.automaticCapabilities(): Model {
+    val override = manualCapabilities ?: return this
+    val base = override.automatic
+    return copy(
+        manualCapabilities = null,
+        contextLength = if (override.context != null) base.context else contextLength,
+        abilities = when {
+            override.reasoning == null -> abilities
+            base.reasoning == true -> (abilities + ModelAbility.REASONING).distinct()
+            else -> abilities - ModelAbility.REASONING
+        },
+        supportedReasoningLevels = if (override.reasoning == null) supportedReasoningLevels else base.efforts.orEmpty(),
+    )
+}
+
+fun Model.withManualCapabilities(
+    provider: ProviderSetting,
+    context: Int?,
+    reasoning: Boolean?,
+    efforts: List<ReasoningLevel>,
+): Model {
+    require(context == null || context > 0)
+    val base = automaticCapabilities()
+    if (context == null && reasoning == null) return base.resolveCapabilities(provider)
+    val manual = ManualModelCapabilities(
+        scope = provider.manualScope(modelId), context = context, reasoning = reasoning,
+        efforts = if (reasoning == true) efforts.distinct() - ReasoningLevel.AUTO else emptyList(),
+        automatic = ModelCapabilities(
+            context = base.contextLength, reasoning = ModelAbility.REASONING in base.abilities,
+            efforts = base.supportedReasoningLevels,
+        ),
+    )
+    return base.copy(manualCapabilities = manual).resolveCapabilities(provider)
+}
+
 fun Model.discovered(provider: ProviderSetting, row: JsonObject): Model =
     discovered(provider, row.modelCapabilities())
 
@@ -107,6 +168,24 @@ fun ProviderSetting.refreshAdvertisedModels(remote: List<Model>): ProviderSettin
 }
 
 fun Model.resolveCapabilities(provider: ProviderSetting, newModel: Boolean = false): Model {
+    manualCapabilities?.let { manual ->
+        val base = automaticCapabilities().resolveCapabilities(provider, newModel)
+        if (!manualMatches(provider)) return base.copy(manualCapabilities = manual)
+        return base.copy(
+            manualCapabilities = manual,
+            contextLength = manual.context?.takeIf { it > 0 } ?: base.contextLength,
+            abilities = when (manual.reasoning) {
+                null -> base.abilities
+                false -> base.abilities - ModelAbility.REASONING
+                true -> (base.abilities + ModelAbility.REASONING).distinct()
+            },
+            supportedReasoningLevels = when (manual.reasoning) {
+                null -> base.supportedReasoningLevels
+                false -> emptyList()
+                true -> manual.efforts - ReasoningLevel.AUTO
+            },
+        )
+    }
     val scope = provider.scopeFor(modelId)
     val sameSource = capabilityScope == null || capabilityScope == scope
     val reported = advertised.takeIf { sameSource }
@@ -154,11 +233,19 @@ private val thinkingToggleHosts = setOf(
 /** Shared by the picker, settings migration and the final request builders. Unknown means automatic. */
 fun Model.reasoningOptions(provider: ProviderSetting?): List<ReasoningLevel> {
     if (ModelAbility.REASONING !in abilities) return emptyList()
+    if (manualCapabilities != null && (provider == null || !manualMatches(provider))) {
+        return if (provider == null) emptyList() else automaticCapabilities().resolveCapabilities(provider).reasoningOptions(provider)
+    }
     val matches = capabilityScope == null || provider?.scopeFor(modelId) == capabilityScope
     val levels = when {
+        manualCapabilities?.reasoning != null -> supportedReasoningLevels
         matches && (supportedReasoningLevels.isNotEmpty() || advertised?.efforts != null) -> supportedReasoningLevels
         provider == null -> emptyList()
         else -> ModelsDevCatalog.lookup(provider, modelId)?.levels(provider).orEmpty()
+    }
+    if (provider is ProviderSetting.AICore || provider is ProviderSetting.LiteRtLocal) return emptyList()
+    if (provider is ProviderSetting.LlamaCppLocal) {
+        return listOf(ReasoningLevel.OFF, ReasoningLevel.AUTO).filter { it == ReasoningLevel.AUTO || it in levels }
     }
     if (provider is ProviderSetting.OpenAI && !provider.useResponseApi) {
         val host = provider.endpoint()?.substringBefore('/')

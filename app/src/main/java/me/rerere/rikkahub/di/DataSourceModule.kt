@@ -143,6 +143,8 @@ val dataSourceModule = module {
     // boot-recovery sweep. AgentRunRepository has no cross-dependencies (only the DAO), so
     // there is no DI-cycle risk here.
     single { get<AppDatabase>().agentRunDao() }
+    single { get<AppDatabase>().usageRecordDao() }
+    single { me.rerere.rikkahub.data.ai.UsageRecorder(get<AppScope>(), get<AppDatabase>().usageRecordDao()::insert) }
     single { AgentRunRepository(get()) }
     single { AgentRunBootRecovery(context = get(), repository = get()) }
 
@@ -150,6 +152,7 @@ val dataSourceModule = module {
 
     single {
         GenerationLoop(
+            usageRecorder = get(),
             context = get(),
             providerManager = get(),
             json = get(),
@@ -164,7 +167,7 @@ val dataSourceModule = module {
     single { me.rerere.rikkahub.data.ai.SystemPromptBuilder() }
 
     single {
-        TranslationHandler(providerManager = get())
+        TranslationHandler(providerManager = get(), usageRecorder = get())
     }
 
     single<OkHttpClient> {

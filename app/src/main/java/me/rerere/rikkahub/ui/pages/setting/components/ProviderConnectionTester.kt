@@ -48,6 +48,9 @@ import me.rerere.hugeicons.HugeIcons
 import me.rerere.hugeicons.stroke.Connect
 import me.rerere.rikkahub.R
 import me.rerere.rikkahub.data.datastore.findProvider
+import me.rerere.rikkahub.data.ai.UsageRecorder
+import me.rerere.rikkahub.data.ai.UsageSource
+import me.rerere.rikkahub.data.ai.UsageTag
 import me.rerere.rikkahub.ui.components.ai.ModelSelector
 import me.rerere.rikkahub.ui.theme.extendColors
 import me.rerere.rikkahub.utils.UiState
@@ -59,6 +62,7 @@ fun ProviderConnectionTester(
 ) {
     var showTestDialog by remember { mutableStateOf(false) }
     val providerManager = koinInject<ProviderManager>()
+    val usageRecorder = koinInject<UsageRecorder>()
     val scope = rememberCoroutineScope()
     val context = LocalContext.current
 
@@ -128,7 +132,9 @@ fun ProviderConnectionTester(
                         val testModel = model ?: return@TextButton
                         // 和聊天一致：模型设置了提供商重写时用重写后的配置（API Key、Base URL 等）发请求 (#2356)
                         val providerSetting = testModel.findProvider(listOf(internalProvider)) ?: internalProvider
-                        val provider = providerManager.getProviderByType(providerSetting)
+                        val provider = usageRecorder.wrap(
+                            providerManager.getProviderByType(providerSetting), UsageTag(UsageSource.CONNECTION_TEST),
+                        )
                         resetStates()
                         scope.launch {
                             launch {

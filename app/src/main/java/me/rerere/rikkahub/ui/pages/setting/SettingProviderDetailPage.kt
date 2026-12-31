@@ -106,6 +106,8 @@ import me.rerere.ai.provider.ProviderSetting
 import me.rerere.ai.provider.TextGenerationParams
 import me.rerere.ai.provider.ModelsDevCatalog
 import me.rerere.ai.provider.resolveCapabilities
+import me.rerere.ai.provider.withManualCapabilities
+import me.rerere.ai.provider.manualMatches
 import me.rerere.ai.provider.refreshAdvertisedModels
 import me.rerere.ai.provider.supportsBuiltInTool
 import me.rerere.ai.ui.UIMessage
@@ -851,6 +853,7 @@ internal fun applyManualModelId(
             supportedReasoningLevels = discovered.supportedReasoningLevels,
             advertised = discovered.advertised,
             capabilityScope = discovered.capabilityScope,
+            manualCapabilities = null,
         )
     } else {
         val base = model.copy(
@@ -867,6 +870,7 @@ internal fun applyManualModelId(
             advertised = null,
             supportedReasoningLevels = emptyList(),
             capabilityScope = null,
+            manualCapabilities = null,
         )
         parentProvider?.let { base.resolveCapabilities(it, newModel = true) } ?: base
     }
@@ -986,12 +990,20 @@ private fun ModelSettingsForm(
                         )
 
                         if (model.type == ModelType.CHAT) {
+                            val source = model.providerOverwrite ?: parentProvider
                             ModalAbilitySelector(
                                 abilities = model.abilities,
                                 onUpdateAbilities = {
-                                    onModelChange(model.copy(abilities = it))
+                                    val enabled = ModelAbility.REASONING in it
+                                    if (source != null && enabled != (ModelAbility.REASONING in model.abilities)) {
+                                        val manual = model.manualCapabilities?.takeIf { model.manualMatches(source) }
+                                        onModelChange(model.withManualCapabilities(
+                                            source, manual?.context, enabled, model.supportedReasoningLevels,
+                                        ))
+                                    } else onModelChange(model.copy(abilities = it))
                                 }
                             )
+                            if (source != null) ModelCapabilityFields(model, source, onModelChange)
                         }
                     }
                 }
@@ -1008,7 +1020,9 @@ private fun ModelSettingsForm(
                         ProviderOverrideSettings(
                             providerOverride = model.providerOverwrite,
                             onUpdateProviderOverride = { providerOverride ->
-                                onModelChange(model.copy(providerOverwrite = providerOverride))
+                                val updated = model.copy(providerOverwrite = providerOverride)
+                                val source = providerOverride ?: parentProvider
+                                onModelChange(if (source != null) updated.resolveCapabilities(source) else updated)
                             },
                             parentProvider = parentProvider
                         )

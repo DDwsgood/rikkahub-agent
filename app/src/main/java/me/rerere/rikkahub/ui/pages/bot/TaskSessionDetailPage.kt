@@ -1,6 +1,6 @@
 package me.rerere.rikkahub.ui.pages.bot
 
-import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -69,7 +69,6 @@ import kotlinx.coroutines.launch
 import me.rerere.hugeicons.HugeIcons
 import me.rerere.hugeicons.stroke.ArrowDown01
 import me.rerere.hugeicons.stroke.ArrowUp02
-import me.rerere.hugeicons.stroke.CheckmarkCircle02
 import me.rerere.hugeicons.stroke.Folder01
 import me.rerere.hugeicons.stroke.StopCircle
 import me.rerere.rikkahub.R
@@ -87,6 +86,7 @@ import me.rerere.rikkahub.data.bot.TaskSessionEngine
 import me.rerere.rikkahub.data.bot.TaskSessionStatus
 import me.rerere.rikkahub.data.datastore.Settings
 import me.rerere.rikkahub.data.datastore.SettingsStore
+import me.rerere.rikkahub.data.db.dao.UsageRecordDao
 import me.rerere.rikkahub.data.datastore.findModelById
 import me.rerere.rikkahub.data.datastore.getAssistantById
 import me.rerere.rikkahub.data.repository.ConversationRepository
@@ -231,14 +231,15 @@ fun TaskSessionDetailPage(
     var following by remember(conversationId) { mutableStateOf(true) }
     val headerItemsCount = (if (taskSession != null) 1 else 0) +
         (if (activeEscalation != null) 1 else 0) + 1 // segmented_tabs
-    val summaryItemsCount = if (
-        taskSession?.summary?.isNotBlank() == true && taskSession?.status?.isTerminal == true
-    ) 1 else 0
-    val bottomScrollIndex = (headerItemsCount + messageNodes.size + summaryItemsCount).coerceAtLeast(0)
+    val terminal = taskSession?.takeIf { it.status.isTerminal }
+    val failureReason = terminal?.takeUnless { it.status == TaskSessionStatus.SUCCEEDED }
+        ?.summary?.trim()?.takeIf { it.isNotEmpty() && messages.lastOrNull()?.toText()?.trim() != it }
+    val showFooter = terminal != null && (failureReason != null || artifacts.isNotEmpty())
+    val bottomScrollIndex = headerItemsCount + messageNodes.size + if (showFooter || messageNodes.isEmpty()) 1 else 0
 
     // Jump to the matched search message when opened from SearchPage, otherwise jump to latest progress.
-    LaunchedEffect(conversationId, selectedTab, messageNodes.size, targetNodeId) {
-        if (selectedTab == 0 && !hasInitialScrolled && messageNodes.isNotEmpty()) {
+    LaunchedEffect(conversationId, selectedTab, messageNodes.size, targetNodeId, showFooter) {
+        if (selectedTab == 0 && !hasInitialScrolled && (messageNodes.isNotEmpty() || showFooter && targetNodeId == null)) {
             val matchedIndex = targetNodeId?.let { id ->
                 messageNodes.indexOfFirst { it.id == id }.takeIf { it >= 0 }
             }
@@ -254,14 +255,14 @@ fun TaskSessionDetailPage(
 
     // Content growth can make the list scrollable without the reader leaving the bottom.
     val autoScroll = settings.displaySetting.enableAutoScroll
-    LaunchedEffect(conversationId, selectedTab, hasInitialScrolled, isActive, autoScroll) {
+    LaunchedEffect(conversationId, selectedTab, hasInitialScrolled, isActive, autoScroll, showFooter) {
         if (selectedTab != 0 || !hasInitialScrolled) return@LaunchedEffect
         snapshotFlow {
             Triple(listState.isScrollInProgress, listState.canScrollForward, listState.layoutInfo.totalItemsCount)
         }.collect { (scrolling, canScroll, count) ->
             if (scrolling || !canScroll) {
                 following = !canScroll
-            } else if (following && isActive && autoScroll && count > 0) {
+            } else if (following && (isActive || showFooter) && autoScroll && count > 0) {
                 listState.scrollToItem(count - 1)
             }
         }
@@ -622,7 +623,7 @@ fun TaskSessionDetailPage(
 
                 when (selectedTab.coerceIn(0, 1)) {
                     0 -> {
-                        if (messageNodes.isEmpty()) {
+                        if (messageNodes.isEmpty() && !showFooter) {
                             item(key = "empty_transcript") {
                                 EmptyTaskTabHint(stringResource(R.string.task_detail_empty_transcript))
                             }
@@ -675,12 +676,14 @@ fun TaskSessionDetailPage(
                                 }
                             }
                         }
-                        val finalSummary = taskSession?.summary?.takeIf {
-                            it.isNotBlank() && taskSession?.status?.isTerminal == true
-                        }
-                        if (finalSummary != null) {
-                            item(key = "final_summary_card") {
-                                TaskFinalSummaryCard(summary = finalSummary, onClickCitation = onClickCitation)
+                        if (showFooter) {
+                            item(key = "task_deliverables") {
+                                TaskDeliverables(
+                                    artifacts, terminal.status != TaskSessionStatus.SUCCEEDED, failureReason,
+                                ) {
+                                    selectedTab = 1
+                                    scope.launch { listState.scrollToItem(headerItemsCount - 1) }
+                                }
                             }
                         }
                     }
@@ -800,6 +803,10 @@ private fun TaskMetadataHeaderCard(
     val nowMs = rememberLiveNowMillis(active = session.status.isActive)
     val durationMs = ((session.finishedAtMs ?: nowMs) - session.createdAtMs).coerceAtLeast(0L)
     val (contextTokens, contextWindow) = rememberTaskContextUsage(session)
+    val usageDao = koinInject<UsageRecordDao>()
+    val totalTokens by remember(session.conversationId) {
+        usageDao.observeTaskTokens(session.conversationId.toString())
+    }.collectAsStateWithLifecycle(initialValue = null)
     val resolvedModelName = remember(settings, session.resolvedModelId) {
         settings.findModelById(session.resolvedModelId)
             ?.let { it.displayName.ifBlank { it.modelId } }
@@ -919,6 +926,12 @@ private fun TaskMetadataHeaderCard(
                     style = MaterialTheme.typography.labelSmall.copy(fontFeatureSettings = "tnum"),
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
+                totalTokens?.let {
+                    Text(
+                        stringResource(R.string.usage_task, formatTokenCount(it)),
+                        style = MaterialTheme.typography.labelSmall,
+                    )
+                }
                 Text(
                     text = stringResource(R.string.task_detail_duration_label, formatDurationMs(durationMs)),
                     style = MaterialTheme.typography.labelSmall.copy(fontFeatureSettings = "tnum"),
@@ -930,44 +943,45 @@ private fun TaskMetadataHeaderCard(
 }
 
 @Composable
-private fun TaskFinalSummaryCard(summary: String, onClickCitation: (String) -> Unit) {
-    Card(
-        modifier = Modifier.fillMaxWidth(),
-        shape = RoundedCornerShape(14.dp),
-        colors = CustomColors.cardColorsOnSurfaceContainer,
-        border = BorderStroke(1.dp, MaterialTheme.colorScheme.primary.copy(alpha = 0.45f)),
-    ) {
-        Column(
-            modifier = Modifier
-                .fillMaxWidth()
-                .padding(14.dp),
-            verticalArrangement = Arrangement.spacedBy(8.dp),
-        ) {
-            Row(
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(6.dp),
-            ) {
-                Icon(
-                    imageVector = HugeIcons.CheckmarkCircle02,
-                    contentDescription = null,
-                    tint = MaterialTheme.colorScheme.primary,
-                    modifier = Modifier.size(18.dp),
-                )
-                Text(
-                    text = stringResource(R.string.task_detail_final_summary_title),
-                    style = MaterialTheme.typography.titleSmall,
-                    fontWeight = FontWeight.SemiBold,
-                )
-            }
-            RichMarkdownContent(
-                content = summary,
-                loading = false,
-                allowMediaQueryNetwork = true,
-                onClickCitation = onClickCitation,
-                renderMarkdown = { md ->
-                    MarkdownBlock(content = md, style = MaterialTheme.typography.bodyMedium)
-                },
+private fun TaskDeliverables(
+    artifacts: List<TaskArtifact>,
+    partial: Boolean,
+    reason: String?,
+    onViewAll: () -> Unit,
+) {
+    val nav = LocalNavController.current
+    Column(Modifier.fillMaxWidth().padding(horizontal = 12.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+        reason?.let {
+            Text(it, color = MaterialTheme.colorScheme.error, maxLines = 5, overflow = TextOverflow.Ellipsis)
+        }
+        if (artifacts.isNotEmpty()) {
+            Text(
+                stringResource(if (partial) R.string.task_partial else R.string.task_registered, artifacts.size),
+                style = MaterialTheme.typography.titleSmall,
             )
+            artifacts.takeLast(3).forEach { artifact ->
+                Row(
+                    modifier = Modifier.fillMaxWidth().clickable {
+                        nav.navigate(Screen.ArtifactViewer(artifactId = artifact.id))
+                    }.padding(vertical = 12.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(12.dp),
+                ) {
+                    Icon(artifact.type.icon(), artifact.type.displayLabel(), tint = MaterialTheme.colorScheme.primary)
+                    Column {
+                        Text(artifact.title, maxLines = 2, overflow = TextOverflow.Ellipsis)
+                        if (artifact.description.isNotBlank()) {
+                            Text(
+                                artifact.description, style = MaterialTheme.typography.bodySmall,
+                                maxLines = 1, overflow = TextOverflow.Ellipsis,
+                            )
+                        }
+                    }
+                }
+            }
+            if (artifacts.size > 3) {
+                TextButton(onClick = onViewAll) { Text(stringResource(R.string.task_all_artifacts)) }
+            }
         }
     }
 }

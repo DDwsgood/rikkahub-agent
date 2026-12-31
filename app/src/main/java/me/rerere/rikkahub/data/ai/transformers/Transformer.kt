@@ -4,6 +4,7 @@ import android.content.Context
 import kotlinx.coroutines.flow.MutableStateFlow
 import me.rerere.ai.provider.Model
 import me.rerere.ai.ui.UIMessage
+import me.rerere.rikkahub.data.ai.UsageTag
 import me.rerere.rikkahub.data.datastore.Settings
 import me.rerere.rikkahub.data.model.Assistant
 import java.time.LocalDate
@@ -26,6 +27,7 @@ class TransformerContext(
      * and must keep a byte-stable prefix; the caller disables legacy injections there.
      */
     val allowLegacyPromptInjections: Boolean = true,
+    val usageTag: UsageTag? = null,
 )
 
 interface MessageTransformer {
@@ -83,8 +85,10 @@ suspend fun List<UIMessage>.transforms(
     pinnedDate: LocalDate? = null,
     pinnedBatteryLevel: Int? = null,
     allowLegacyPromptInjections: Boolean = true,
+    usageTag: UsageTag? = null,
 ): List<UIMessage> {
     val ctx = TransformerContext(
+        usageTag = usageTag,
         context = context,
         model = model,
         assistant = assistant,

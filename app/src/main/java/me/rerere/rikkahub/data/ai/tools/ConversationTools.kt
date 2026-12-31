@@ -10,9 +10,11 @@ import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
 import kotlinx.serialization.json.put
 import me.rerere.ai.core.InputSchema
+import me.rerere.ai.core.MessageRole
 import me.rerere.ai.core.Tool
 import me.rerere.ai.ui.UIMessagePart
 import me.rerere.rikkahub.data.ai.MicroCompact
+import me.rerere.rikkahub.data.ai.dialogueText
 import me.rerere.rikkahub.data.db.fts.MessageSearchResult
 import me.rerere.rikkahub.data.db.fts.MessageSearchSort
 import me.rerere.rikkahub.data.db.fts.MessageSearchSource
@@ -201,11 +203,11 @@ internal fun createConversationHistoryToolWithLoader(
 ): Tool = Tool(
     name = "conversation_history",
     description = """
-        Read original, unmodified conversation records directly from the database.
+        Read live or persisted conversation history.
         Use this ONE unified tool for:
         1) MicroCompact recall: pass `record_id` (e.g. `mc:<nodeId>:<toolCallId>` shown in a `[MicroCompacted ...]` stub, a message node UUID, or any node id shown in a `<context_archive>` log) to retrieve the exact original tool output or message before pruning, with optional `offset_chars` and `max_chars`.
         2) Pre-compaction or recent history: pass `mode="compacted"` (with optional `before_node_id`, `query`, `offset`, `limit`) or `mode="recent"` to inspect conversation turns.
-        3) Inside a delegated task session, pass `conversation_id="parent"` with `mode="recent"` (or `mode="compacted"`) to inspect the Main Bot's parent conversation context when earlier turns or details may be missing.
+        3) Workers: `conversation_id="parent"` defaults to recent dialogue (user requests, clarifications and replies). Keep conversation_id on every call. Pass next_cursor as cursor with the same query to page back. Use the supplied continuation to read longer dialogue; record_id alone with conversation_id reads the original record.
     """.trimIndent(),
     needsApproval = { true },
     parameters = {
@@ -241,6 +243,14 @@ internal fun createConversationHistoryToolWithLoader(
                     put("type", "string")
                     put("description", "Optional case-insensitive substring filter for `compacted`/`recent` modes.")
                 })
+                put("cursor", buildJsonObject {
+                    put("type", "string")
+                    put("description", "Exclusive node anchor returned as next_cursor; omit offset when using this.")
+                })
+                put("view", buildJsonObject {
+                    put("type", "string")
+                    put("description", "For parent record_id: dialogue to continue visible text, raw (default) for the original.")
+                })
                 put("offset", buildJsonObject {
                     put("type", "integer")
                     put("description", "Message list offset (default 0) for `compacted`/`recent` modes.")
@@ -263,8 +273,6 @@ internal fun createConversationHistoryToolWithLoader(
     execute = { args ->
         val obj = args.jsonObject
         val recordId = obj["record_id"]?.jsonPrimitive?.contentOrNull?.trim()?.takeIf { it.isNotEmpty() }
-        val mode = obj["mode"]?.jsonPrimitive?.contentOrNull?.trim()?.lowercase()
-            ?: if (recordId != null) "record" else "compacted"
         val requestedConvIdStr = obj["conversation_id"]?.jsonPrimitive?.contentOrNull?.trim()?.takeIf { it.isNotEmpty() }
         val targetConvId = if (requestedConvIdStr != null) {
             if (requestedConvIdStr.equals("parent", ignoreCase = true)) {
@@ -296,6 +304,9 @@ internal fun createConversationHistoryToolWithLoader(
         val conversation = loadConversation(targetConvId)
             ?: return@Tool listOf(UIMessagePart.Text("""{"status":"error","error":"conversation_not_found"}"""))
 
+        val parent = targetConvId == parentConversationId
+        val mode = obj["mode"]?.jsonPrimitive?.contentOrNull?.trim()?.lowercase()
+            ?: if (recordId != null) "record" else if (parent) "recent" else "compacted"
         val maxChars = (obj["max_chars"]?.jsonPrimitive?.intOrNull ?: 8_000).coerceIn(256, 24_000)
         val offsetChars = (obj["offset_chars"]?.jsonPrimitive?.intOrNull ?: 0).coerceAtLeast(0)
 
@@ -339,19 +350,23 @@ internal fun createConversationHistoryToolWithLoader(
             val node = conversation.messageNodes.firstOrNull { it.id == nodeUuid }
                 ?: return@Tool listOf(UIMessagePart.Text("""{"status":"error","error":"node_not_found","record_id":"$recordId"}"""))
             val msg = node.currentMessage
-            val fullText = renderMessageNodeFullText(msg.parts)
+            val dialogue = parent && obj["view"]?.jsonPrimitive?.contentOrNull == "dialogue"
+            val fullText = if (dialogue) msg.dialogueText() else renderMessageNodeFullText(msg.parts)
             val safeOffset = offsetChars.coerceAtMost(fullText.length)
             val end = (safeOffset + maxChars).coerceAtMost(fullText.length)
             val slice = fullText.substring(safeOffset, end)
             val payload = buildJsonObject {
                 put("status", "ok")
                 put("mode", "node_record")
+                if (parent) put("conversation_id", "parent")
+                if (dialogue) put("view", "dialogue")
                 put("record_id", recordId)
                 put("role", msg.role.name.lowercase())
                 put("total_chars", fullText.length)
                 put("offset_chars", safeOffset)
                 put("returned_chars", slice.length)
                 put("has_more", end < fullText.length)
+                if (end < fullText.length) put("next_offset_chars", end)
                 put("content", slice)
             }
             return@Tool listOf(UIMessagePart.Text(JsonInstantPretty.encodeToString(payload)))
@@ -388,58 +403,55 @@ internal fun createConversationHistoryToolWithLoader(
         } else {
             selectedNodes.asSequence()
         }
-        val renderedPairs = mutableListOf<Pair<MessageNode, String>>()
-        var skipped = 0
-        var hasMore = false
-        for (node in sourceSequence) {
-            if (query != null) {
-                val fullText = renderMessageNodeFullText(node.currentMessage.parts)
-                if (!fullText.contains(query, ignoreCase = true)) continue
-                if (skipped < offset) {
-                    skipped++
-                    continue
-                }
-                if (renderedPairs.size < limit) {
-                    renderedPairs.add(node to fullText)
-                } else {
-                    hasMore = true
-                    break
-                }
-            } else {
-                if (skipped < offset) {
-                    skipped++
-                    continue
-                }
-                if (renderedPairs.size < limit) {
-                    renderedPairs.add(node to renderMessageNodeFullText(node.currentMessage.parts))
-                } else {
-                    hasMore = true
-                    break
-                }
-            }
+        val cursor = obj["cursor"]?.jsonPrimitive?.contentOrNull
+        val start = if (cursor == null) 0 else {
+            val index = sourceSequence.indexOfFirst { it.id.toString() == cursor }
+            if (index < 0) return@Tool listOf(UIMessagePart.Text("""{"status":"error","error":"invalid_cursor"}"""))
+            index + 1
         }
-        if (isRecentMode) {
-            renderedPairs.reverse()
-        }
+        val dialogue = parent && isRecentMode
+        val renderedPairs = sourceSequence.drop(start).mapNotNull { node ->
+            val full = if (dialogue) node.currentMessage.dialogueText()
+                else renderMessageNodeFullText(node.currentMessage.parts)
+            if (dialogue && full.isBlank() || query != null && !full.contains(query, ignoreCase = true)) null
+            else node to full
+        }.drop(if (cursor == null) offset else 0).take(limit + 1).toList()
+        val userIndex = if (dialogue) renderedPairs.take(limit).indexOfFirst {
+            it.first.currentMessage.role == MessageRole.USER
+        } else -1
         var remainingChars = maxChars
-        val itemsJson = buildJsonArray {
-            for ((node, full) in renderedPairs) {
-                if (remainingChars <= 0) break
-                val msg = node.currentMessage
-                val clipped = if (full.length > remainingChars) {
-                    full.take(remainingChars) + "\n...[truncated; call conversation_history(record_id=\"${node.id}\") for full text]"
-                } else {
-                    full
+        val items = mutableListOf<JsonObject>()
+        for ((node, full) in renderedPairs.take(limit)) {
+            if (remainingChars <= 0) break
+            val msg = node.currentMessage
+            val reserved = if (items.size < userIndex) minOf(maxChars / 2, renderedPairs[userIndex].second.length) else 0
+            val budget = if (items.size < userIndex) (remainingChars - reserved) / (userIndex - items.size)
+                else remainingChars
+            val match = query?.let { full.indexOf(it, ignoreCase = true) } ?: 0
+            val from = (match - budget / 3).coerceIn(0, (full.length - budget).coerceAtLeast(0))
+            val end = minOf(full.length, from + budget)
+            val clipped = full.substring(from, end)
+            remainingChars -= clipped.length
+            items += buildJsonObject {
+                put("node_id", node.id.toString())
+                put("role", msg.role.name.lowercase())
+                put("created_at", msg.createdAt.toString())
+                put("content", clipped)
+                if (clipped.length < full.length) {
+                    put("truncated", true)
+                    put("offset_chars", from)
+                    put("total_chars", full.length)
+                    put("continuation", buildJsonObject {
+                        put("conversation_id", if (parent) "parent" else targetConvId.toString())
+                        put("record_id", node.id.toString())
+                        if (dialogue) put("view", "dialogue")
+                        put("offset_chars", if (from > 0) 0 else end)
+                    })
                 }
-                remainingChars -= clipped.length
-                add(buildJsonObject {
-                    put("node_id", node.id.toString())
-                    put("role", msg.role.name.lowercase())
-                    put("created_at", msg.createdAt.toString())
-                    put("content", clipped)
-                })
             }
         }
+        val hasMore = renderedPairs.size > items.size
+        val itemsJson = JsonArray(if (isRecentMode) items.asReversed() else items)
         val payload = buildJsonObject {
             put("status", "ok")
             put("mode", mode)
@@ -449,6 +461,7 @@ internal fun createConversationHistoryToolWithLoader(
             put("offset", offset)
             put("returned_count", itemsJson.size)
             put("has_more", hasMore)
+            if (hasMore) put("next_cursor", renderedPairs[items.lastIndex].first.id.toString())
             put("messages", itemsJson)
         }
         listOf(UIMessagePart.Text(JsonInstantPretty.encodeToString(payload)))

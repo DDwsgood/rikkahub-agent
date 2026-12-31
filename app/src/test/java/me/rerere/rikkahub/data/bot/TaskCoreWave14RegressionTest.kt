@@ -17,6 +17,11 @@ import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withTimeout
+import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.buildJsonObject
+import kotlinx.serialization.json.jsonObject
+import kotlinx.serialization.json.jsonPrimitive
+import kotlinx.serialization.json.put
 import me.rerere.ai.core.MessageRole
 import me.rerere.ai.provider.Model
 import me.rerere.ai.provider.ModelAbility
@@ -32,6 +37,7 @@ import me.rerere.rikkahub.data.agentrun.FakeAgentRunDao
 import me.rerere.rikkahub.data.ai.tools.HeadlessConversations
 import me.rerere.rikkahub.data.datastore.DEFAULT_ASSISTANT_ID
 import me.rerere.rikkahub.data.datastore.Settings
+import me.rerere.rikkahub.data.datastore.SettingsStore
 import me.rerere.rikkahub.data.db.dao.TaskArtifactDao
 import me.rerere.rikkahub.data.db.dao.TaskArtifactMetaRow
 import me.rerere.rikkahub.data.db.dao.TaskSessionDao
@@ -66,6 +72,38 @@ import kotlin.uuid.Uuid
  * - cancelTask vs approval-wait worker race produces a single CANCELLED outcome.
  */
 class TaskCoreWave14RegressionTest {
+    @Test
+    fun `telegram browser token keeps the main user turns through task_dispatch`() = runBlocking {
+        val harness = Harness()
+        val parent = MAIN_BOT_CONVERSATION_ID
+        val token = "telegram-test"
+        HeadlessConversations.acquireBrowserHeadless(parent, token)
+        try {
+            harness.settings.value = dispatchSettings()
+            harness.conversations[parent] = Conversation.ofId(parent, DEFAULT_ASSISTANT_ID).copy(
+                messageNodes = listOf(
+                    UIMessage.user("first instruction").toMessageNode(),
+                    UIMessage.assistant("x".repeat(30_000)).toMessageNode(),
+                    UIMessage.user("now do it").toMessageNode(),
+                ),
+            )
+            val engine = harness.newEngine(insertConversation = { harness.conversations[it.id] = it })
+            engine.parentEventEnqueuerForTest = {}
+            engine.taskTurnExecutorForTest = { SendMessageResult(success = true) }
+            val store = SettingsStore(null, harness.scope, harness.settings)
+            val tool = taskDispatchTool(engine, store, parent, turnRoutingProvider = { 42L to 1L })
+            val result = tool.execute(buildJsonObject {
+                put("title", "user turns")
+                put("context_turns", 2)
+            }).single() as UIMessagePart.Text
+            val payload = Json.parseToJsonElement(result.text).jsonObject
+            assertEquals(result.text, "2", payload["forwarded_context_turns"]?.jsonPrimitive?.content)
+            withTimeout(3_000L) { awaitInactive(engine, Uuid.parse(payload.getValue("task_id").jsonPrimitive.content)) }
+        } finally {
+            HeadlessConversations.releaseBrowserHeadless(parent, token)
+            harness.close()
+        }
+    }
 
     @Test
     fun `resumed turn cannot succeed or notify with artifacts from an earlier turn`() = runBlocking {

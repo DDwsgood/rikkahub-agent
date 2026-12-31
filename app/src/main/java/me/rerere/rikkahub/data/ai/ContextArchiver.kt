@@ -3,7 +3,6 @@ package me.rerere.rikkahub.data.ai
 import kotlinx.datetime.LocalDateTime
 import kotlinx.datetime.toJavaLocalDateTime
 import me.rerere.ai.core.MessageRole
-import me.rerere.ai.ui.ToolApprovalState
 import me.rerere.ai.ui.UIMessage
 import me.rerere.ai.ui.UIMessagePart
 import me.rerere.rikkahub.data.bot.ConversationRedactor
@@ -70,7 +69,6 @@ object ContextArchiver {
     private const val TASK_SUMMARY_MAX_CHARS = 200
     private const val CHECKPOINT_MAX_CHARS = 9_000
 
-    private val EVENT_PREFIXES = listOf("[Task Completed]", "[系统事件", "[定时任务")
     private val SCHEDULED_BRIEFING_PREFIXES = listOf("[定时任务")
 
     /** Tools whose payload names a task this turn started or resumed. */
@@ -249,8 +247,8 @@ object ContextArchiver {
                 endExclusive = end,
                 startMs = messages.first().createdAt.toEpochMs(zone),
                 endMs = messages.maxOf { (it.finishedAt ?: it.createdAt).toEpochMs(zone) },
-                isEvent = EVENT_PREFIXES.any(opening::startsWith),
-                isScheduledBriefing = SCHEDULED_BRIEFING_PREFIXES.any(opening::startsWith),
+                isEvent = messages.first().isBackgroundEvent(),
+                isScheduledBriefing = messages.first().isBackgroundEvent() && SCHEDULED_BRIEFING_PREFIXES.any(opening::startsWith),
                 startedTaskIds = messages.flatMapTo(LinkedHashSet(), ::startedTaskIds),
             )
         }
@@ -410,15 +408,11 @@ object ContextArchiver {
 
     /** The user's own words can live inside a tool call; they must outlive the call. */
     private fun userAnswer(tool: UIMessagePart.Tool): String? {
-        val answer = (tool.approvalState as? ToolApprovalState.Answered)?.answer
-            ?: tool.takeIf { it.toolName == "ask_user" }?.output?.filterIsInstance<UIMessagePart.Text>()
-                ?.joinToString("\n") { it.text }
-            ?: return null
-        if (answer.isBlank()) return null
+        val answer = tool.userAnswerText() ?: return null
         return "${singleLine(tool.input, ANSWER_MAX_CHARS)} -> ${singleLine(answer, ANSWER_MAX_CHARS)}"
     }
 
-    private fun finalText(message: UIMessage): String? {
+    internal fun finalText(message: UIMessage): String? {
         val lastToolIndex = message.parts.indexOfLast { it is UIMessagePart.Tool }
         val closing = textOf(message.parts.drop(lastToolIndex + 1))
         if (closing.isNotBlank()) return closing

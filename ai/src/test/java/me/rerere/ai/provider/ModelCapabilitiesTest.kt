@@ -18,6 +18,57 @@ class ModelCapabilitiesTest {
     private val model = Model(modelId = "deepseek-flash", abilities = listOf(ModelAbility.REASONING))
     private fun row(text: String) = Json.parseToJsonElement(text).jsonObject
 
+    @Test fun `alias manual settings persist, survive refresh and restore the newest automatic values`() {
+        val alias = Model(modelId = "team-alpha")
+        val edited = alias.withManualCapabilities(gateway, 65536, true, listOf(LOW, HIGH))
+        val restored = Json.decodeFromString<Model>(Json.encodeToString(edited)).resolveCapabilities(gateway)
+        assertEquals(65536, restored.contextLength)
+        assertEquals(listOf(AUTO, LOW, HIGH), restored.reasoningOptions(gateway))
+        val params = TextGenerationParams(model = restored, reasoningLevel = HIGH)
+        assertEquals("\"high\"", chat(gateway, params)["reasoning_effort"].toString())
+        assertEquals("\"team-alpha\"", chat(gateway, params)["model"].toString())
+        assertTrue(runCatching { row("""{"reasoning_effort":"max"}""").checkReasoningOverrides(restored, gateway) }.isFailure)
+        val remote = alias.discovered(gateway, row("""{"context_window":32000,"reasoning":false}"""))
+        val refreshed = gateway.copy(models = listOf(restored)).refreshAdvertisedModels(listOf(remote)).models.single()
+        assertEquals(65536, refreshed.contextLength)
+        assertEquals(listOf(AUTO, LOW, HIGH), refreshed.reasoningOptions(gateway))
+        val automatic = refreshed.withManualCapabilities(gateway, null, null, emptyList())
+        assertEquals(32000, automatic.contextLength)
+        assertTrue(automatic.reasoningOptions(gateway).isEmpty())
+        assertNull(restored.withManualCapabilities(gateway, null, false, emptyList()).contextLength)
+        assertTrue(runCatching { alias.withManualCapabilities(gateway, 0, null, emptyList()) }.isFailure)
+    }
+
+    @Test fun `manual settings are scoped to provider endpoint protocol and id`() {
+        val alias = Model(modelId = "team-alpha")
+        val edited = alias.withManualCapabilities(gateway, 65536, true, listOf(LOW, HIGH))
+        val responses = gateway.copy(useResponseApi = true)
+        for (other in listOf(responses, gateway.copy(baseUrl = "https://gateway.invalid/v2"),
+            gateway.copy(id = kotlin.uuid.Uuid.random()))) {
+            val changed = edited.resolveCapabilities(other)
+            assertFalse(changed.manualMatches(other))
+            assertNotEquals(65536, changed.contextLength)
+            assertFalse(HIGH in changed.reasoningOptions(other))
+        }
+        assertFalse(edited.copy(modelId = "team-beta").manualMatches(gateway))
+        val updated = edited.withManualCapabilities(responses, null, true, listOf(HIGH))
+        val params = TextGenerationParams(model = updated, reasoningLevel = HIGH)
+        val body = ResponseAPI(OkHttpClient(), KeyRoulette.default()).createRequestBody(responses, emptyList(), params, false)
+        assertEquals("\"high\"", body.getValue("reasoning").jsonObject["effort"].toString())
+    }
+
+    @Test fun `manual levels follow the transport and respect toggle only backends`() {
+        val alias = Model(modelId = "team-alpha")
+        val codex = ProviderSetting.Codex()
+        val model = alias.withManualCapabilities(codex, 65536, true, listOf(HIGH))
+        val transport = ProviderSetting.OpenAI(id = codex.id, baseUrl = "https://chatgpt.com/backend-api/codex", useResponseApi = true)
+        assertEquals(HIGH, model.safeReasoning(transport, HIGH))
+        for (provider in listOf(ProviderSetting.LlamaCppLocal(), gateway.copy(baseUrl = "https://api.moonshot.cn/v1"))) {
+            val toggle = alias.withManualCapabilities(provider, null, true, listOf(OFF, HIGH))
+            assertEquals(listOf(OFF, AUTO), toggle.reasoningOptions(provider))
+        }
+    }
+
     private fun chat(provider: ProviderSetting.OpenAI, params: TextGenerationParams): JsonObject {
         val api = ChatCompletionsAPI(OkHttpClient(), KeyRoulette.default())
         val build = api.javaClass.getDeclaredMethod("buildChatCompletionRequest", List::class.java,

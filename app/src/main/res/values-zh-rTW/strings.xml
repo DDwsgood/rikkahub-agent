@@ -3079,7 +3079,6 @@
   <string name="task_detail_boundary_readonly">能力邊界：僅基礎網頁唯讀</string>
   <string name="task_detail_steps_label">步數 %1$d/%2$d</string>
   <string name="task_detail_duration_label">耗時 %1$s</string>
-  <string name="task_detail_final_summary_title">任務結案報告</string>
   <string name="inspector_header_main">對話上下文與長期筆記</string>
   <string name="inspector_header_scratchpad">本次臨時對話上下文</string>
   <string name="inspector_subtitle_main">%1$d 則訊息 · %2$d 個執行中的任務</string>

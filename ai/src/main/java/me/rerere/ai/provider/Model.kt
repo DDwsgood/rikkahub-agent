@@ -27,6 +27,7 @@ data class Model(
     val supportedReasoningLevels: List<ReasoningLevel> = emptyList(),
     val advertised: ModelCapabilities? = null,
     val capabilityScope: String? = null,
+    val manualCapabilities: ManualModelCapabilities? = null,
 )
 
 @Serializable

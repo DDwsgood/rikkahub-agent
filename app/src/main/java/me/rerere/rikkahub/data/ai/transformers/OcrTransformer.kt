@@ -12,6 +12,9 @@ import me.rerere.ai.core.MessageRole
 import me.rerere.ai.provider.Modality
 import me.rerere.ai.provider.Model
 import me.rerere.ai.provider.ProviderManager
+import me.rerere.rikkahub.data.ai.UsageRecorder
+import me.rerere.rikkahub.data.ai.UsageSource
+import me.rerere.rikkahub.data.ai.UsageTag
 import me.rerere.ai.provider.TextGenerationParams
 import me.rerere.ai.provider.generateTextFromStream
 import me.rerere.ai.provider.withoutBuiltInTools
@@ -152,6 +155,7 @@ object OcrTransformer : InputMessageTransformer, KoinComponent {
                                             part = part,
                                             settings = settings,
                                             cacheKey = keyFor(part.url),
+                                            tag = ctx.usageTag?.copy(source = UsageSource.OCR),
                                         )
                                     )
                                 }
@@ -170,13 +174,14 @@ object OcrTransformer : InputMessageTransformer, KoinComponent {
     suspend fun performOcr(part: UIMessagePart.Image): String {
         val settings = get<SettingsStore>().settingsFlow.value
         val key = ocrCacheKey(part.url, settings.ocrModelId, settings.ocrPrompt)
-        return performOcr(part, settings, key)
+        return performOcr(part, settings, key, UsageTag(UsageSource.OCR))
     }
 
     private suspend fun performOcr(
         part: UIMessagePart.Image,
         settings: Settings,
         cacheKey: String,
+        tag: UsageTag?,
     ): String {
         cache.get(cacheKey)?.let { cachedResult ->
             Log.d(TAG, "performOcr: Using cached result for ${part.url.take(MAX_OCR_CACHE_KEY_PREFIX)}")
@@ -190,7 +195,7 @@ object OcrTransformer : InputMessageTransformer, KoinComponent {
             ?: return "[Image]"
         val providerSetting = model.findProvider(settings.providers)
             ?: return "[Image]"
-        val provider = get<ProviderManager>().getProviderByType(providerSetting)
+        val provider = get<UsageRecorder>().wrap(get<ProviderManager>().getProviderByType(providerSetting), tag)
         val imageUrl = try {
             normalizeImageUrlForOcr(part.url)
         } catch (e: SecurityException) {

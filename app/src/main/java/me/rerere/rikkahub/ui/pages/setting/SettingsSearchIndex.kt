@@ -290,6 +290,13 @@ fun settingsSearchIndex(developerMode: Boolean): List<SettingsSearchEntry> {
             keywords = listOf("外观与系统", "代理", "HTTP代理", "SOCKS", "User-Agent", "UA", "proxy", "network", "vpn"),
         ),
         SettingsSearchEntry(
+            titleRes = R.string.stats_page_title,
+            descriptionRes = R.string.usage_desc,
+            groupRes = R.string.setting_group_appearance_system,
+            route = Screen.Stats,
+            keywords = listOf("统计", "用量", "消耗", "模型排行", "热力图", "token", "usage", "worker", "stats"),
+        ),
+        SettingsSearchEntry(
             titleRes = R.string.backup_page_title,
             descriptionRes = R.string.setting_page_data_backup_desc,
             groupRes = R.string.setting_group_appearance_system,

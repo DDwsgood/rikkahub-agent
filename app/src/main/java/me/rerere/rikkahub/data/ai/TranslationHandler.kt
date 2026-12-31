@@ -24,12 +24,14 @@ import me.rerere.rikkahub.utils.applyPlaceholders
 import java.util.Locale
 
 class TranslationHandler(
+    private val usageRecorder: UsageRecorder,
     private val providerManager: ProviderManager,
 ) {
     fun translateText(
         settings: Settings,
         sourceText: String,
         targetLanguage: Locale,
+        usageTag: UsageTag? = UsageTag(UsageSource.TRANSLATION),
         onStreamUpdate: ((String) -> Unit)? = null,
     ): Flow<String> = flow {
         val model = settings.providers.findModelById(settings.translateModeId)
@@ -37,7 +39,7 @@ class TranslationHandler(
         val provider = model.findProvider(settings.providers)
             ?: error("Translation provider not found")
 
-        val providerHandler = providerManager.getProviderByType(provider)
+        val providerHandler = usageRecorder.wrap(providerManager.getProviderByType(provider), usageTag)
         val plan = buildTranslationRequestPlan(
             model = model,
             sourceText = sourceText,

@@ -20,6 +20,7 @@ import me.rerere.rikkahub.data.db.migrations.Migration_32_33
 import me.rerere.rikkahub.data.db.migrations.Migration_33_34
 import me.rerere.rikkahub.data.db.migrations.Migration_34_35
 import me.rerere.rikkahub.data.db.migrations.Migration_35_36
+import me.rerere.rikkahub.data.db.migrations.Migration_36_37
 
 /** Registered manual Room migrations, shared with staged backup validation and JVM tests. */
 internal val APP_DATABASE_MIGRATIONS: Array<Migration> = arrayOf(
@@ -37,6 +38,7 @@ internal val APP_DATABASE_MIGRATIONS: Array<Migration> = arrayOf(
     Migration_33_34,
     Migration_34_35,
     Migration_35_36,
+    Migration_36_37,
 )
 
 /** Shared schema, migrations and extensions for the app and staged backup validation. */

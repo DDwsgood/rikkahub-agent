@@ -1283,6 +1283,7 @@ internal fun mergeSteeredMessages(
 }
 
 class GenerationLoop(
+    private val usageRecorder: UsageRecorder,
     private val context: Context,
     private val providerManager: ProviderManager,
     private val json: Json,
@@ -1295,6 +1296,7 @@ class GenerationLoop(
     private val networkRecovery = GenerationNetworkRecovery(AndroidNetworkReadinessProbe(context))
 
     fun generateText(
+        usageTag: UsageTag?,
         settings: Settings,
         model: Model,
         messages: List<UIMessage>,
@@ -1365,7 +1367,7 @@ class GenerationLoop(
         pendingSteerProvider: (() -> List<UIMessage>)? = null,
     ): Flow<GenerationChunk> = flow {
         val provider = model.findProvider(settings.providers) ?: error("Provider not found")
-        val providerImpl = providerManager.getProviderByType(provider)
+        val providerImpl = usageRecorder.wrap(providerManager.getProviderByType(provider), usageTag)
 
         // Replay safety: scan the input messages for tools that were Approved + began
         // execution but never produced output (process killed mid-execute). Without this
@@ -1613,6 +1615,7 @@ class GenerationLoop(
                             )
                             onBeforeModelRequest()
                             generateInternal(
+                                usageTag = usageTag,
                                 assistant = assistant,
                                 settings = settings,
                                 systemAddendum = systemAddendum,
@@ -2324,6 +2327,7 @@ class GenerationLoop(
     }
 
     private suspend fun generateInternal(
+        usageTag: UsageTag?,
         assistant: Assistant,
         settings: Settings,
         systemAddendum: String? = null,
@@ -2487,6 +2491,7 @@ class GenerationLoop(
             }
         }.transforms(
             transformers = transformers,
+            usageTag = usageTag,
             context = context,
             model = model,
             assistant = assistant,

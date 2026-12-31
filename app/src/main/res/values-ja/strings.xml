@@ -2702,7 +2702,6 @@ mDNSアドレス: .localホスト名を使用し、IPを知らなくても同じ
   <string name="task_detail_boundary_readonly">権限範囲：公開 Web 読み取りのみ</string>
   <string name="task_detail_steps_label">ステップ %1$d/%2$d</string>
   <string name="task_detail_duration_label">所要時間 %1$s</string>
-  <string name="task_detail_final_summary_title">タスク完了レポート</string>
   <string name="inspector_header_main">会話コンテキストと長期メモ</string>
   <string name="inspector_header_scratchpad">一時チャットのコンテキスト</string>
   <string name="inspector_subtitle_main">%1$d 件のメッセージ · 実行中タスク %2$d 件</string>

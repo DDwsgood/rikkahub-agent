@@ -308,7 +308,7 @@ fun taskDispatchTool(
                         put("type", "integer")
                         put(
                             "description",
-                            "Optional number of recent user conversation turns to forward verbatim into " +
+                            "Recent user turns to forward (full current request + earlier exchanges, long history excerpted) into " +
                                 "<user_request_verbatim> (default 1: only the current user message; range 1..${TaskSessionEngine.MAX_CONTEXT_TURNS}). " +
                                 "Increase only when the task directly depends on immediately preceding turns.",
                         )
@@ -379,6 +379,7 @@ fun taskDispatchTool(
                         .getOrDefault(staticTaskToolReadiness(s.grantedPacks))
                     toolJson(buildJsonObject {
                         put("task_id", s.conversationId.toString())
+                        put("forwarded_context_turns", outcome.forwardedTurns)
                         put("title", s.title)
                         put("status", s.status.wire)
                         put("model_tier", s.modelTier.wire)

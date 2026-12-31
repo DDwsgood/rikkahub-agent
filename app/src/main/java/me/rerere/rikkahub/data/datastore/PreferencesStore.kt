@@ -1503,7 +1503,7 @@ class SettingsStore internal constructor(
         settings.copy(providers = settings.providers.map { provider ->
             val models = provider.models.map { model ->
                 val source = model.providerOverwrite ?: provider
-                if (ModelsDevCatalog.lookup(source, model.modelId) != null || model.advertised != null) {
+                if (model.manualCapabilities != null || ModelsDevCatalog.lookup(source, model.modelId) != null || model.advertised != null) {
                     model.resolveCapabilities(source)
                 } else model
             }
@@ -1561,11 +1561,11 @@ class SettingsStore internal constructor(
         val cached = settingsFlow.value
         if (!cached.init && failure == null) return cached
         // Filter out the dummy sentinel: an uninitialized placeholder is never a loaded config.
-        val loaded = settingsFlowRaw.first { !it.init }
+        val loaded = resolveModelsForDisplay(settingsFlowRaw.first { !it.init })
         if (settingsCollectorJob?.isActive != true) {
             // A previous terminal/transient failure ended the background collector; keep the
             // flow consistent with this successful retry and restart collection.
-            _settingsFlow.value = resolveModelsForDisplay(loaded)
+            _settingsFlow.value = loaded
             startSettingsCollectorIfNeeded()
         }
         return loaded

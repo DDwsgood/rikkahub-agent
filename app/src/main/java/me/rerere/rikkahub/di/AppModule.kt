@@ -331,6 +331,7 @@ val appModule = module {
 
     single {
         ChatService(
+            usageRecorder = get(),
             context = get(),
             appScope = get(),
             appEventBus = get(),

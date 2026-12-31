@@ -43,6 +43,10 @@ import me.rerere.rikkahub.data.agentrun.AgentRunRepository
 import me.rerere.rikkahub.data.agentrun.AgentRunStatus
 import me.rerere.rikkahub.data.agentrun.HeartbeatThrottle
 import me.rerere.rikkahub.data.agentrun.runPeriodicHeartbeat
+import me.rerere.rikkahub.data.ai.ContextArchiver
+import me.rerere.rikkahub.data.ai.attachmentLabels
+import me.rerere.rikkahub.data.ai.confirmedAnswers
+import me.rerere.rikkahub.data.ai.isBackgroundEvent
 import me.rerere.rikkahub.data.ai.tools.ConversationSystemAddendum
 import me.rerere.rikkahub.data.ai.tools.HeadlessConversations
 import me.rerere.rikkahub.data.ai.tools.local.AgentWorkspace
@@ -219,6 +223,7 @@ sealed interface DispatchOutcome {
     data class Dispatched(
         val session: TaskSession,
         val report: TaskReportPayload? = null,
+        val forwardedTurns: Int = 0,
     ) : DispatchOutcome
 
     data class Rejected(
@@ -440,6 +445,8 @@ class TaskSessionEngine internal constructor(
     private val oneTimeExceptionPacksByTask = ConcurrentHashMap<Uuid, MutableSet<CapabilityPack>>()
     private val seenGlobalPacksByTask = ConcurrentHashMap<Uuid, Set<CapabilityPack>>()
     private val deliveryTargetsByTask = ConcurrentHashMap<Uuid, Pair<Long?, Long?>>()
+
+    internal fun hasTelegramDelivery(taskId: Uuid) = deliveryTargetsByTask[taskId]?.first != null
     private val taskReports = ConcurrentHashMap<Uuid, TaskReportPayload>()
     private val ledgerIds = ConcurrentHashMap<Uuid, String>()
     private val finalizeMutexes = ConcurrentHashMap<Uuid, Mutex>()
@@ -1090,7 +1097,9 @@ class TaskSessionEngine internal constructor(
         val parentVerbatimContext = if (
             request.triggerSource == TaskTriggerSource.USER_DISPATCH &&
             parentConversationId != null &&
-            !isHeadlessDispatchParent(parentConversationId)
+            // Telegram uses a browser-only token on the shared Main Bot. It still has a
+            // user conversation. Keep the separate recursive dispatch guard below intact.
+            !shouldSuppressTaskParentEvent(parentConversationId)
         ) {
             resolveParentVerbatimContext(parentConversationId, request.contextTurns)
         } else {
@@ -1274,7 +1283,7 @@ class TaskSessionEngine internal constructor(
                         turnToken = turnToken,
                     )
                 }
-                DispatchOutcome.Dispatched(initialSession)
+                DispatchOutcome.Dispatched(initialSession, forwardedTurns = parentVerbatimContext?.includedTurns ?: 0)
             } catch (ce: CancellationException) {
                 rollbackDispatch(taskConvId, agentRunId, conversationInserted, sessionUpserted)
                 throw ce
@@ -2624,16 +2633,19 @@ class TaskSessionEngine internal constructor(
             val userText: String,
             val userAttachments: List<UIMessagePart>,
             val assistantMsgs: MutableList<Pair<UIMessage, String>> = mutableListOf(),
+            val answers: MutableList<String> = mutableListOf(),
         )
 
         private fun UIMessagePart.isTaskAttachment() =
             this is UIMessagePart.Image || this is UIMessagePart.Document ||
                 this is UIMessagePart.Video || this is UIMessagePart.Audio
 
-        private fun isInternalParentEvent(text: String): Boolean =
-            text.startsWith("[Task Completed]") ||
-                text.startsWith("[系统事件 ·") ||
-                text.startsWith("[定时任务")
+        private fun excerpt(text: String, limit: Int): String {
+            if (text.length <= limit) return text
+            val marker = "\n[… truncated; use conversation_history …]\n"
+            val half = (limit - marker.length).coerceAtLeast(2) / 2
+            return text.take(half) + marker + text.takeLast(half)
+        }
 
         /**
          * Extracts the verbatim triggering user conversation window from the parent session:
@@ -2652,26 +2664,28 @@ class TaskSessionEngine internal constructor(
             timeZone: TimeZone = TimeZone.currentSystemDefault(),
         ): ParentRequest? {
             val conversationTurns = mutableListOf<ConversationTurn>()
+            var current: ConversationTurn? = null
             for (msg in messages) {
                 if (msg.isSynthetic) continue
-                val text = msg.parts
-                    .filterIsInstance<UIMessagePart.Text>()
-                    .joinToString("\n") { it.text }
-                    .trim()
                 when (msg.role) {
                     MessageRole.USER -> {
-                        if (isInternalParentEvent(text)) continue
+                        current = null
+                        if (msg.isBackgroundEvent()) continue
+                        val text = msg.parts.filterIsInstance<UIMessagePart.Text>()
+                            .joinToString("\n") { it.text }.trim()
                         val attachments = msg.parts.filter { it.isTaskAttachment() }
                         if (text.isEmpty() && attachments.isEmpty()) continue
-                        conversationTurns += ConversationTurn(
+                        current = ConversationTurn(
                             userMsg = msg,
                             userText = text,
                             userAttachments = attachments,
                         )
+                        conversationTurns += current
                     }
                     MessageRole.ASSISTANT -> {
-                        if (text.isEmpty()) continue
-                        conversationTurns.lastOrNull()?.assistantMsgs?.add(msg to text)
+                        val turn = current ?: continue
+                        msg.confirmedAnswers().takeIf(String::isNotBlank)?.let(turn.answers::add)
+                        ContextArchiver.finalText(msg)?.let { turn.assistantMsgs.add(msg to it) }
                     }
                     else -> Unit
                 }
@@ -2702,60 +2716,32 @@ class TaskSessionEngine internal constructor(
             val spanMinutes = ((latestUserMs - earliestContinuousMs).coerceAtLeast(0L) + 30_000L) / 60_000L
 
             val requestedTurns = turns.coerceIn(1, MAX_CONTEXT_TURNS)
-            val triggerText = latestTurn.userText.ifEmpty { "[User attachments]" }
-            val effectiveMaxChars = if (requestedTurns <= 1) {
-                maxChars
-            } else {
-                maxOf(maxChars, (maxChars + (requestedTurns - 1) * 2_000).coerceAtMost(16_000))
-            }
-
-            if (requestedTurns == 1 || latestTurn.userText.isEmpty() || latestTurn.userText.length >= effectiveMaxChars) {
-                return ParentRequest(
-                    text = triggerText,
-                    attachments = latestTurn.userAttachments,
-                    includedTurns = 1,
-                    continuousSessionTurns = continuousTurns,
-                    continuousSessionSpanMinutes = spanMinutes,
-                    hasOmittedContinuousHistory = continuousTurns > 1,
-                )
-            }
-
-            val history = ArrayDeque<String>()
-            history.addFirst("[User]\n${latestTurn.userText}")
-            var includedTurns = 1
-            var usedChars = history.first().length
-
-            val minTurnIndex = (conversationTurns.size - requestedTurns).coerceAtLeast(0)
-            for (i in conversationTurns.lastIndex - 1 downTo minTurnIndex) {
-                val turn = conversationTurns[i]
-                val assistantText = turn.assistantMsgs.lastOrNull()?.second.orEmpty()
-                val userBlock = turn.userText.takeIf { it.isNotEmpty() }?.let { "[User]\n$it" }
-                val assistantBlock = assistantText.takeIf { it.isNotEmpty() }?.let { "[Assistant]\n$it" }
-
-                var addedForTurn = false
-                if (assistantBlock != null) {
-                    val delta = assistantBlock.length + 2
-                    if (usedChars + delta > effectiveMaxChars) break
-                    history.addFirst(assistantBlock)
-                    usedChars += delta
+            val triggerText = (listOf(latestTurn.userText.ifEmpty { "[User attachments]" }) +
+                latestTurn.answers).joinToString("\n")
+            // Each requested exchange gets a share, even when the latest request alone exceeds
+            // the budget. Never forward an orphan reply or copy earlier attachment bytes.
+            val window = conversationTurns.takeLast(requestedTurns)
+            val previous = window.size - 1
+            val budget = ((maxChars + previous * 2_000).coerceAtMost(16_000) - triggerText.length)
+                .coerceAtLeast(previous * 800) / previous.coerceAtLeast(1)
+            val history = window.dropLast(1).map { turn ->
+                val question = (listOf(turn.userText, turn.userMsg.attachmentLabels()) + turn.answers)
+                    .filter(String::isNotBlank).joinToString("\n")
+                val answer = turn.assistantMsgs.lastOrNull()?.second.orEmpty()
+                val user = excerpt(question, if (answer.isBlank()) budget else maxOf(budget / 2, budget - answer.length))
+                buildString {
+                    append("[User]\n$user")
+                    if (answer.isNotBlank()) append("\n\n[Assistant]\n${excerpt(answer, budget - user.length)}")
                 }
-                if (userBlock != null) {
-                    val delta = userBlock.length + 2
-                    if (usedChars + delta > effectiveMaxChars) break
-                    history.addFirst(userBlock)
-                    usedChars += delta
-                    addedForTurn = true
-                }
-                if (addedForTurn) includedTurns++
             }
 
             return ParentRequest(
-                text = if (history.size > 1) history.joinToString("\n\n") else triggerText,
+                text = if (previous == 0) triggerText else (history + "[User]\n$triggerText").joinToString("\n\n"),
                 attachments = latestTurn.userAttachments,
-                includedTurns = includedTurns,
+                includedTurns = window.size,
                 continuousSessionTurns = continuousTurns,
                 continuousSessionSpanMinutes = spanMinutes,
-                hasOmittedContinuousHistory = continuousTurns > includedTurns,
+                hasOmittedContinuousHistory = continuousTurns > window.size,
             )
         }
 

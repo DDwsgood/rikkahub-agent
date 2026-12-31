@@ -7,6 +7,7 @@ import me.rerere.hugeicons.stroke.Message01
 import me.rerere.hugeicons.stroke.Rocket01
 import me.rerere.hugeicons.stroke.Zap
 import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -24,6 +25,9 @@ import androidx.compose.foundation.layout.wrapContentWidth
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.material3.Card
+import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.FilterChip
+import androidx.compose.material3.TextButton
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
 import androidx.compose.material3.LargeFlexibleTopAppBar
@@ -33,16 +37,22 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.input.nestedscroll.nestedScroll
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import me.rerere.rikkahub.R
 import me.rerere.rikkahub.ui.components.nav.BackButton
+import me.rerere.rikkahub.ui.context.LocalSettings
 import me.rerere.rikkahub.ui.theme.CustomColors
 import me.rerere.rikkahub.utils.plus
 import org.koin.androidx.compose.koinViewModel
@@ -55,6 +65,22 @@ import java.util.Locale
 @Composable
 fun StatsPage(vm: StatsVM = koinViewModel()) {
     val stats by vm.stats.collectAsStateWithLifecycle()
+    val days by vm.days.collectAsStateWithLifecycle()
+    val usage by vm.usage.collectAsStateWithLifecycle()
+    var clearing by remember { mutableStateOf(false) }
+    if (clearing) {
+        AlertDialog(
+            onDismissRequest = { clearing = false },
+            title = { Text(stringResource(R.string.usage_clear)) },
+            text = { Text(stringResource(R.string.usage_clear_confirm)) },
+            dismissButton = { TextButton(onClick = { clearing = false }) { Text(stringResource(R.string.cancel)) } },
+            confirmButton = {
+                TextButton(onClick = { clearing = false; vm.clearUsage() }) {
+                    Text(stringResource(R.string.delete), color = MaterialTheme.colorScheme.error)
+                }
+            },
+        )
+    }
 
     val scrollBehavior = TopAppBarDefaults.exitUntilCollapsedScrollBehavior()
 
@@ -70,21 +96,35 @@ fun StatsPage(vm: StatsVM = koinViewModel()) {
         },
         containerColor = CustomColors.topBarColors.containerColor,
     ) { padding ->
-        if (stats.isLoading) {
-            Box(
-                modifier = Modifier
-                    .fillMaxSize()
-                    .padding(padding),
-                contentAlignment = Alignment.Center
-            ) {
-                CircularProgressIndicator()
-            }
-        } else {
             LazyColumn(
                 modifier = Modifier.fillMaxSize(),
                 contentPadding = padding + PaddingValues(8.dp),
                 verticalArrangement = Arrangement.spacedBy(8.dp),
             ) {
+                item {
+                    Column(Modifier.padding(horizontal = 12.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                        Row(Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            listOf(7, 30, 90).forEach { option ->
+                                FilterChip(
+                                    selected = days == option, onClick = { vm.setDays(option) },
+                                    label = { Text(stringResource(R.string.usage_days, option)) },
+                                )
+                            }
+                        }
+                        Text(stringResource(R.string.usage_scope), style = MaterialTheme.typography.bodySmall)
+                        val period = usage?.takeIf { it.days == days }
+                        if (period == null) CircularProgressIndicator()
+                        else if (period.requests == 0L) Text(stringResource(R.string.usage_empty))
+                        else RequestUsage(period)
+                        TextButton(onClick = { clearing = true }) { Text(stringResource(R.string.usage_clear)) }
+                        Text(stringResource(R.string.usage_saved), style = MaterialTheme.typography.titleLarge)
+                        Text(stringResource(R.string.usage_saved_hint), style = MaterialTheme.typography.bodySmall)
+                    }
+                }
+                if (stats.isLoading) {
+                    item { CircularProgressIndicator(Modifier.padding(16.dp)) }
+                    return@LazyColumn
+                }
                 item {
                     HeatmapCard(
                         conversationsPerDay = stats.conversationsPerDay,
@@ -98,8 +138,89 @@ fun StatsPage(vm: StatsVM = koinViewModel()) {
                     )
                 }
             }
+    }
+}
+
+@Composable
+private fun RequestUsage(period: UsagePeriod) {
+    Text(stringResource(R.string.usage_reported, period.reported, period.requests))
+    if (period.reported == 0L) {
+        Text(stringResource(R.string.usage_unknown))
+        return
+    }
+    UsageLine(stringResource(R.string.usage_total), "%,d".format(period.total))
+    UsageLine(stringResource(R.string.stats_page_input_tokens), "%,d".format(period.input))
+    UsageLine(stringResource(R.string.stats_page_output_tokens), "%,d".format(period.output))
+    UsageLine(stringResource(R.string.stats_page_cached_tokens), "%,d".format(period.cached))
+    if (period.total > 0) {
+        UsageLine(stringResource(R.string.usage_worker), "%.1f%%".format(100.0 * period.worker / period.total))
+    }
+    Text(stringResource(R.string.usage_trend), style = MaterialTheme.typography.titleMedium)
+    var index by remember(period.start, period.days) { mutableStateOf(period.days - 1) }
+    val unknown = stringResource(R.string.usage_unknown)
+    fun dailyLabel(i: Int): String =
+        if (period.start.plusDays(i.toLong()).toString() in period.unreportedDays) unknown
+        else "%,d Token".format(period.daily[i])
+    val peak = period.daily.maxOrNull()?.coerceAtLeast(1) ?: 1L
+    val scroll = rememberScrollState()
+    androidx.compose.runtime.LaunchedEffect(period.start) { scroll.scrollTo(scroll.maxValue) }
+    Row(Modifier.fillMaxWidth().horizontalScroll(scroll), verticalAlignment = Alignment.Bottom) {
+        period.daily.forEachIndexed { i, count ->
+            val description = "${period.start.plusDays(i.toLong())}: ${dailyLabel(i)}"
+            Box(
+                Modifier.width(32.dp).height(104.dp).semantics { contentDescription = description }
+                    .clickable { index = i }.padding(horizontal = 4.dp),
+                contentAlignment = Alignment.BottomCenter,
+            ) {
+                Box(
+                    Modifier.fillMaxWidth().height((2 + 98f * count / peak).dp)
+                        .background(if (i == index) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.secondaryContainer),
+                )
+            }
         }
     }
+    UsageLine(period.start.plusDays(index.toLong()).toString(), dailyLabel(index))
+    val providers = LocalSettings.current.providers
+    val names = remember(providers) {
+        providers.flatMap { provider ->
+            provider.models.map { it.id.toString() to "${it.displayName.ifBlank { it.modelId }} · ${provider.name}" }
+        }.toMap()
+    }
+    Text(stringResource(R.string.usage_models), style = MaterialTheme.typography.titleMedium)
+    period.models.forEach { (id, tokens) ->
+        UsageLine(names[id] ?: period.rows.first { it.modelId == id }.modelName, "%,d".format(tokens))
+    }
+    listOf(R.string.usage_sources to period.sources, R.string.usage_channels to period.channels).forEach { (title, rows) ->
+        Text(stringResource(title), style = MaterialTheme.typography.titleMedium)
+        rows.forEach { (key, tokens) -> UsageLine(usageLabel(key), "%,d".format(tokens)) }
+    }
+}
+
+@Composable
+private fun UsageLine(label: String, value: String) {
+    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(16.dp)) {
+        Text(label, Modifier.weight(1f), style = MaterialTheme.typography.bodyMedium)
+        Text(value, style = MaterialTheme.typography.titleSmall.copy(fontFeatureSettings = "tnum"))
+    }
+}
+
+@Composable
+private fun usageLabel(key: String): String = when (key) {
+    "CHAT" -> stringResource(R.string.usage_chat)
+    "CONNECTION_TEST" -> stringResource(R.string.setting_provider_page_test_connection)
+    "WORKER" -> "Worker"
+    "COMPRESSION" -> stringResource(R.string.usage_compression)
+    "TITLE" -> stringResource(R.string.usage_title)
+    "SUGGESTION" -> stringResource(R.string.usage_suggestions)
+    "TRANSLATION" -> stringResource(R.string.usage_translation)
+    "MEMORY" -> stringResource(R.string.usage_memory)
+    "APP" -> "App"
+    "TELEGRAM" -> "Telegram"
+    "TASK" -> stringResource(R.string.usage_task_event)
+    "CRON" -> stringResource(R.string.usage_scheduled)
+    "WORKFLOW" -> stringResource(R.string.usage_workflow)
+    "EXTERNAL" -> stringResource(R.string.usage_external)
+    else -> key
 }
 
 @Composable

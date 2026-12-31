@@ -5,6 +5,8 @@ import me.rerere.ai.provider.Model
 import me.rerere.ai.provider.ModelAbility
 import me.rerere.ai.provider.ModelType
 import me.rerere.ai.provider.ProviderSetting
+import me.rerere.ai.provider.withManualCapabilities
+import me.rerere.rikkahub.data.bot.ModelTier
 import me.rerere.rikkahub.data.model.Assistant
 import me.rerere.rikkahub.utils.JsonInstant
 import org.junit.Assert.assertEquals
@@ -24,6 +26,25 @@ class ChatModelPreferencesTest {
         assistantId = active.id,
         defaultChatReasoning = MEDIUM,
     )
+
+    @Test
+    fun `restored alias keeps independent fast and deep choices and context budget`() {
+        val gateway = ProviderSetting.OpenAI(baseUrl = "https://gateway.invalid/v1", enabled = true)
+        val alias = Model(modelId = "team-alpha").withManualCapabilities(gateway, 65536, true, listOf(LOW, HIGH))
+        val saved = settings.copy(
+            providers = listOf(gateway.copy(models = listOf(alias))),
+            chatModelId = alias.id, fastModelId = alias.id, deepModelId = alias.id,
+            fastModelReasoningLevel = LOW, deepModelReasoningLevel = HIGH,
+            modelReasoningLevels = mapOf(alias.id to XHIGH),
+            autoCompactionThresholdMode = AutoCompactionThresholdMode.PERCENT,
+        )
+        val restored = JsonInstant.decodeFromString<Settings>(JsonInstant.encodeToString(saved)).normalizeForRestore()
+        val model = restored.findModelById(alias.id)!!
+        assertEquals(65536, restored.getCompactionContextLength(model))
+        assertEquals(AUTO, restored.chatReasoning(model))
+        assertEquals(LOW, restored.taskReasoning(model, ModelTier.FAST))
+        assertEquals(HIGH, restored.taskReasoning(model, ModelTier.DEEP))
+    }
 
     @Test
     fun `same model shares an override and explicit auto survives a new global default and reload`() {

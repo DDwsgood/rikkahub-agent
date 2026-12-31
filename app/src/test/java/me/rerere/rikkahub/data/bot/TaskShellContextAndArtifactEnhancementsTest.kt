@@ -25,6 +25,86 @@ import java.nio.file.Files
 import kotlin.uuid.Uuid
 
 class TaskShellContextAndArtifactEnhancementsTest {
+    @Test
+    fun `each dispatched turn survives huge replies, oversized triggers and attachment only followups`() {
+        val file = UIMessagePart.Document("content://private", "notes.md")
+        val history = listOf(
+            UIMessage.user("excluded"),
+            UIMessage.user("offline only"),
+            UIMessage.assistant("").copy(parts = listOf(
+                UIMessagePart.Tool("1", "ask_user", "{}", listOf(UIMessagePart.Text("choice B"))),
+                UIMessagePart.Text("y".repeat(20_000)),
+            )),
+            UIMessage.user("[Task Completed]\ntask_id: noise"),
+            UIMessage.assistant("irrelevant"),
+            UIMessage.user("preserve formatting"),
+            UIMessage.assistant("x".repeat(20_000)),
+        )
+        for (trigger in listOf(UIMessage.user("z".repeat(20_000)), UIMessage.user("").copy(parts = listOf(file)))) {
+            val req = TaskSessionEngine.extractParentVerbatimContext(history + trigger, turns = 3)!!
+            val prompt = BotPrompts.buildTaskWorkerDynamicContext(grantedPacks = emptySet(), userContextVerbatim = req.text)
+            assertEquals(3, req.includedTurns)
+            assertTrue(prompt.contains("offline only"))
+            assertTrue(prompt.contains("choice B"))
+            assertTrue(prompt.contains("preserve formatting"))
+            assertTrue(prompt.contains("truncated"))
+            assertFalse(prompt.contains("excluded") || prompt.contains("noise") || prompt.contains("irrelevant"))
+            if (file in trigger.parts) assertEquals(listOf(file), req.attachments)
+            else assertTrue(prompt.contains("z".repeat(20_000)))
+        }
+    }
+
+    @Test
+    fun `parent defaults to clean recent dialogue and resumes anchored history after append`() = runBlocking {
+        val parent = Uuid.random()
+        val answer = "a".repeat(10_000) + "late-match"
+        val event = "[Task Completed]\ntask_id: sample"
+        var conv = Conversation.ofId(parent, Uuid.random()).copy(messageNodes = listOf(
+            MessageNode.of(UIMessage.user("oldest")),
+            MessageNode.of(UIMessage.user(event).copy(turnOrigin = "APP")),
+            MessageNode.of(UIMessage.assistant("").copy(parts = listOf(
+                UIMessagePart.Reasoning("private"),
+                UIMessagePart.Tool("1", "shell", "private", listOf(UIMessagePart.Text("t".repeat(8_000)))),
+                UIMessagePart.Tool("2", "ask_user", "{}", listOf(UIMessagePart.Text("choice C"))),
+            ))),
+            MessageNode.of(UIMessage.user("keep offline")),
+            MessageNode.of(UIMessage.assistant("").copy(parts = listOf(
+                UIMessagePart.Reasoning("private"), UIMessagePart.Text(answer),
+            ))),
+            MessageNode.of(UIMessage.user("hidden").copy(turnOrigin = "TASK")),
+            MessageNode.of(UIMessage.user("[Task Completed]\ntask_id: hidden")),
+        ))
+        val tool = createConversationHistoryToolWithLoader(
+            loadConversation = { conv }, loadCompaction = { null }, currentConversationId = Uuid.random(),
+            excludedConversationIdsProvider = { emptySet() }, allowOtherConversations = false,
+            parentConversationId = parent, allowedCrossConversationIds = setOf(parent),
+        )
+        suspend fun read(input: kotlinx.serialization.json.JsonObject) = Json.parseToJsonElement(
+            (tool.execute(input).single() as UIMessagePart.Text).text,
+        ).jsonObject
+        val first = read(buildJsonObject { put("conversation_id", "parent") })
+        val msgs = first.getValue("messages").jsonArray
+        assertEquals(2, msgs.size)
+        assertTrue(msgs.first().toString().contains("keep offline"))
+        assertFalse(msgs.toString().contains("hidden") || msgs.toString().contains("private"))
+        val last = msgs.last().jsonObject
+        val continuation = read(last.getValue("continuation").jsonObject)
+        assertEquals(answer, last.getValue("content").jsonPrimitive.content + continuation.getValue("content").jsonPrimitive.content)
+        val search = read(buildJsonObject {
+            put("conversation_id", parent.toString())
+            put("query", "late-match")
+            put("max_chars", 256)
+        })
+        assertTrue(search.getValue("messages").toString().contains("late-match"))
+        conv = conv.copy(messageNodes = conv.messageNodes + MessageNode.of(UIMessage.user("newest")))
+        val older = read(buildJsonObject {
+            put("conversation_id", "parent")
+            put("cursor", first.getValue("next_cursor"))
+        }).getValue("messages").jsonArray
+        assertEquals(3, older.size)
+        assertTrue(older.toString().contains("choice C") && older.toString().contains("sample"))
+        assertFalse(older.toString().contains("private") || older.toString().contains("tttt") || older.toString().contains("newest"))
+    }
 
     @Test
     fun `scratch shell description contract advertises full workspace toolchain and shared tmp and unmounted data volumes`() {

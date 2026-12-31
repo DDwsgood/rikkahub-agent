@@ -158,7 +158,7 @@ fun MainSessionInspectorSheet(
         settings.findModelById(conversation.chatModelId) ?: settings.mainBotChatModel()
     }
     val effectiveContextLength = remember(settings, currentModel) {
-        (settings.getCompactionContextLength(currentModel) ?: 128_000).coerceAtLeast(1_024)
+        (currentModel?.contextLength ?: settings.getCompactionContextLength(currentModel) ?: 128_000).coerceAtLeast(1)
     }
 
     val estimatedActiveTokens = remember(conversation.messageNodes, compaction) {

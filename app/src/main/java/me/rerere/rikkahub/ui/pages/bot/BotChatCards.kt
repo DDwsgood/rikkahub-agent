@@ -1481,7 +1481,7 @@ internal fun formatContextUsage(contextTokens: Long, contextWindow: Int): String
 
 internal fun resolveTaskContextWindow(settings: Settings, resolvedModelId: Uuid?): Int {
     val model = settings.findModelById(resolvedModelId) ?: settings.mainBotChatModel()
-    return (settings.getCompactionContextLength(model) ?: 128_000).coerceAtLeast(1_024)
+    return (model?.contextLength ?: settings.getCompactionContextLength(model) ?: 128_000).coerceAtLeast(1)
 }
 
 @Composable

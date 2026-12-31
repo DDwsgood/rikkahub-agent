@@ -98,6 +98,9 @@ import me.rerere.rikkahub.data.ai.tools.LocalToolOption
 import me.rerere.rikkahub.data.ai.ArchivePlan
 import me.rerere.rikkahub.data.ai.ArchiveTask
 import me.rerere.rikkahub.data.ai.ContextArchiver
+import me.rerere.rikkahub.data.ai.UsageRecorder
+import me.rerere.rikkahub.data.ai.UsageSource
+import me.rerere.rikkahub.data.ai.usageTag
 import me.rerere.rikkahub.data.ai.GenerationLoop
 import me.rerere.rikkahub.data.ai.ContextBudgetPlanner
 import me.rerere.rikkahub.data.ai.ContextCompactionPlanner
@@ -1217,6 +1220,7 @@ internal class AuxJobRegistry {
 }
 
 class ChatService(
+    private val usageRecorder: UsageRecorder,
     private val context: Application,
     private val appScope: AppScope,
     private val appEventBus: AppEventBus,
@@ -1276,6 +1280,13 @@ class ChatService(
 
     // 统一会话管理
     private val sessions = ConcurrentHashMap<Uuid, ConversationSession>()
+
+    private fun usageOrigin(id: Uuid): String =
+        if (taskSessionEngine?.hasTelegramDelivery(id) == true) TurnOrigin.TELEGRAM.name
+        else sessions[id]?.activeTurnOrigin?.name ?: TurnOrigin.APP.name
+
+    private suspend fun auxiliaryUsage(id: Uuid, source: UsageSource) =
+        usageTag(source, taskSessionRepository?.getById(id), usageOrigin(id))
 
     private suspend fun loadConversationLiveOrPersisted(targetId: Uuid): Conversation? {
         val live = runCatching { getConversationFlow(targetId).value }
@@ -1910,6 +1921,7 @@ class ChatService(
                     val userNode = UIMessage(
                         role = MessageRole.USER,
                         parts = processedContent,
+                        turnOrigin = origin.name,
                     ).toMessageNode().copy(id = assignedUserNodeId)
                     val withUser = mutexFor(conversationId).withLock {
                         transitionSessionState(session) { base ->
@@ -4458,6 +4470,10 @@ class ChatService(
             var lastModelRequestRealtimeMs = 0L
             var lastObservedNetworkEpoch = NetworkChangeMonitor.currentNetworkEpoch()
             generationLoop.generateText(
+                usageTag = usageTag(
+                    if (isMemoryCurationSession) UsageSource.MEMORY else UsageSource.CHAT,
+                    sessionRow, usageOrigin(conversationId),
+                ),
                 onCancelledSnapshot = cancelledSnapshot::set,
                 onBackgroundToolPending = if (activeTaskSession != null) { pendingTool ->
                     runCatching {
@@ -5051,7 +5067,9 @@ class ChatService(
                 return@runSuspendCatching
             }
 
-            val providerHandler = providerManager.getProviderByType(provider)
+            val providerHandler = usageRecorder.wrap(
+                providerManager.getProviderByType(provider), auxiliaryUsage(conversationId, UsageSource.TITLE),
+            )
             val result = providerHandler.generateTextFromStream(
                 providerSetting = provider,
                 messages = listOf(
@@ -5209,7 +5227,9 @@ class ChatService(
             // persist an older Conversation snapshot over newer messages.
             setConversationSuggestions(conversationId, emptyList())
 
-            val providerHandler = providerManager.getProviderByType(provider)
+            val providerHandler = usageRecorder.wrap(
+                providerManager.getProviderByType(provider), auxiliaryUsage(conversationId, UsageSource.SUGGESTION),
+            )
             val result = providerHandler.generateTextFromStream(
                 providerSetting = provider,
                 messages = listOf(
@@ -5905,7 +5925,9 @@ class ChatService(
             )
         }
 
-        val providerHandler = providerManager.getProviderByType(provider)
+        val providerHandler = usageRecorder.wrap(
+            providerManager.getProviderByType(provider), auxiliaryUsage(conversation.id, UsageSource.COMPRESSION),
+        )
         // In token-threshold mode the user has supplied an explicit request-size ceiling for
         // this model family. Prefer it over missing/stale provider metadata. In percent mode we
         // still use the model's advertised context, falling back to the planner's conservative
@@ -6165,7 +6187,9 @@ class ChatService(
                     transcript = transcript,
                     targetTokens = targetTokens,
                 )
-                val providerHandler = providerManager.getProviderByType(provider)
+                val providerHandler = usageRecorder.wrap(
+                    providerManager.getProviderByType(provider), auxiliaryUsage(conversationId, UsageSource.COMPRESSION),
+                )
                 val response = providerHandler.generateTextFromStream(
                     providerSetting = provider,
                     messages = listOf(UIMessage.user(prompt)),
@@ -6761,6 +6785,7 @@ class ChatService(
                 updateTranslationField(conversationId, message.id, loadingText)
 
                 translationHandler.translateText(
+                    usageTag = auxiliaryUsage(conversationId, UsageSource.TRANSLATION),
                     settings = settings,
                     sourceText = messageText,
                     targetLanguage = targetLanguage

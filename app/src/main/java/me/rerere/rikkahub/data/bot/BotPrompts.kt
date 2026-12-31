@@ -222,6 +222,7 @@ object BotPrompts {
             "- If no shell tool is available, do not assume shell commands or extra tools exist; use only your " +
                 "granted tools or request `workspace` when shell access is actually needed.",
         )
+        appendLine("- Earlier [User]/[Assistant] exchanges in `<user_request_verbatim>` are context; the last [User] request and its clarifications are current. Read `conversation_history(conversation_id=\"parent\")` for missing details, keeping `conversation_id=\"parent\"` when paging or reopening a node.")
         appendLine("- `<core_memory>` and `memory_recall` are read-only background context; never write memories.")
         appendLine(
             "- **Completeness comes first.** Your final direct assistant reply IS your task summary and reaches the " +
@@ -238,7 +239,8 @@ object BotPrompts {
             "- **Register artifacts selectively.** Most tasks need 0 or 1. Questions, research, and analysis usually " +
                 "need none, because the reply carries the answer. Good candidates for `task_register_artifact` are a file " +
                 "the user asked for, a finished document they would save or share, a generated image, or a dataset that " +
-                "is too large or structured for the reply.",
+                "is too large or structured for the reply. For a report-style Markdown document, register " +
+                "`type=\"text\"` with `mime_type=\"text/markdown\"`.",
         )
         appendLine(
             "- Before registering, consider whether the artifact adds something the reply does not. Prefer citing " +
